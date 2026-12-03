@@ -49,6 +49,7 @@ import {
   runCommand,
   schemaCommand,
   suppressCommand,
+  unsuppressCommand,
   forgetCommand,
   generateCommand,
   scoreCommand,
@@ -171,6 +172,7 @@ const ACTIONS: Record<string, any> = {
   crm_sync: crmSyncCommand,
   reconcile: reconcileCommand,
   suppress: suppressCommand,
+  unsuppress: unsuppressCommand,
   forget: forgetCommand,
   interrupt: interruptCommand,
   // Operator surfaces (canary: authorize LI, complete mail, claim call, export audit)
@@ -240,6 +242,7 @@ const MUTATING_ACTIONS = new Set([
   'crm_sync',
   'reconcile',
   'suppress',
+  'unsuppress',
   'forget',
   'interrupt',
   'stage_review_authorize',

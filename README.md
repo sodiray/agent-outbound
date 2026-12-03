@@ -368,12 +368,18 @@ npx agent-outbound suppress <list> --value "jane@example.com" [--type email|phon
 # Suppress many identifiers in one call (one DB open, one transaction)
 npx agent-outbound suppress <list> --file suppress.jsonl
 
+# Undo suppressions: preview, then remove by value and/or reason glob
+npx agent-outbound unsuppress <list> --where-reason "bulk_cleanup*" --dry-run
+npx agent-outbound unsuppress <list> --value "jane@example.com" [--type email] [--reason TEXT]
+
 # Right-to-be-forgotten: scrub PII, suppress all channels, log compliance event
 npx agent-outbound forget <list> --email "jane@example.com"
 npx agent-outbound forget <list> --phone "208-555-1234"
 ```
 
 `suppress --file` reads JSONL, one `{"type": "email", "value": "jane@example.com", "reason": "asked_not_to_contact"}` per line (`type` defaults to `email`, `reason` to `manual_suppress`). Each row does what a single `suppress` does: a list registry row, the mirrored global registry row, a `suppress` compliance-log row, and revocation of queued drafts to that recipient. Every row is validated before anything is written; one invalid row rejects the batch. An identifier already in the registry is reported `already_suppressed` and not written again, so re-running a file is a no-op. The result lists a per-row outcome.
+
+`unsuppress` removes matching rows from this list's suppression registry and the global registry row each one was mirrored to (same entry id). Global rows written by other lists are never touched. It needs a selector: `--value` (exact, case-insensitive), `--where-reason` (a glob: `*` matches any run of characters, `?` one character, and a plain string is an exact match), or both. `--type` narrows either one. Each removal writes an `unsuppress` compliance-log row that records the original reason, source and timestamp. `--dry-run` lists the matches and changes nothing. By default only operator-written rows (`suppress`, `suppress --file`) are removable. Rows the engine wrote (bounces, opt-out replies, `forget`, CRM do-not-contact) are reported as protected unless you pass `--all-sources`. The result flags any removed identifier that is still suppressed by another entry (another list's global row, or a domain entry). Drafts revoked by the original suppression stay revoked.
 
 `forget` clears contact name, title, email, and phone from the record; sets all do-not-contact flags; adds global suppression entries; and writes an immutable compliance audit log.
 

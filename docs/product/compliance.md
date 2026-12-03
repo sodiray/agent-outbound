@@ -55,6 +55,8 @@ The tool adds to suppression automatically on:
 /outbound suppress --email noone@example.com --reason dnc_request
 /outbound suppress --domain competitor.com --reason manual
 /outbound forget --email someone@example.com        # GDPR-style full PII clear
+/outbound suppress --file suppress.jsonl            # many at once: {type, value, reason} per line
+/outbound unsuppress --value noone@example.com      # undo an operator suppression (--dry-run to preview)
 ```
 
 ## Global vs. Per-List Suppression
@@ -100,6 +102,8 @@ The tool doesn't ship a GDPR-compliant motion. Country gating can keep EU recipi
 ## The Audit Log
 
 Every suppression change, opt-out, and forget operation writes to an append-only audit log. If a prospect disputes a send, the operator can produce a full history: when did they get added, when did they opt out, what happened when.
+
+Removing a suppression is audited the same way: `unsuppress` writes one `unsuppress` row per removal, recording the original reason, source and timestamp. It only removes operator-written suppressions by default. Opt-outs, bounces, forget requests and CRM do-not-contact entries are protected unless `--all-sources` is passed explicitly.
 
 ## CRM DNC Sync
 

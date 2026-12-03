@@ -86,6 +86,7 @@ export {
   mcpTestCommand,
 } from './mcp.js';
 export { leadAddCommand, leadOverridesCommand, leadSetCommand, leadUnsetCommand } from './leads.js';
+export { unsuppressCommand } from './suppression.js';
 export { attioDomainsCommand } from './attio-domains.js';
 export { recordsReevaluateCommand } from './reevaluate.js';
 export { mailboxesListCommand, mailboxesShowCommand, mailboxesTestCommand } from './mailboxes.js';

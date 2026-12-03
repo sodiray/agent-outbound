@@ -727,6 +727,7 @@ const BASIC_COMMANDS: Array<{
   { name: 'assets open', description: 'Open a generated asset in the local environment.', mutating: true },
   { name: 'log', description: 'Record an outbound action and optional transition.', mutating: true },
   { name: 'suppress', description: 'Add an identifier to suppression state; --file rows.jsonl ({type, value, reason}) adds many in one transaction.', mutating: true },
+  { name: 'unsuppress', description: 'Remove operator-written suppression rows from one list (and their mirrored global rows) by --value and/or --where-reason glob; --dry-run previews.', mutating: true },
   { name: 'forget', description: 'Remove personal contact data from matching records.', mutating: true },
   { name: 'crm sync', description: 'Synchronize eligible records with the configured CRM.', mutating: true },
   { name: 'duplicates list', description: 'List possible or confirmed duplicate records.', mutating: false },

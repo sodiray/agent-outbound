@@ -145,6 +145,7 @@ import {
   sourceMoreCommand,
   sourceTerritoryCommand,
   suppressCommand,
+  unsuppressCommand,
   forgetCommand,
   generateCommand,
   routePlanCommand,
@@ -2583,6 +2584,25 @@ const run = async () => {
       return;
     }
     out()(suppressCommand({ list, value, valueType, reason }));
+    return;
+  }
+
+  if (command === 'unsuppress') {
+    const list = String(argv.shift() || '');
+    const value = consumeFlag(argv, '--value', '');
+    const whereReason = consumeFlag(argv, '--where-reason', '');
+    const valueType = consumeFlag(argv, '--type', '');
+    const reason = consumeFlag(argv, '--reason', 'manual_unsuppress');
+    const dryRun = hasFlag(argv, '--dry-run');
+    const allSources = hasFlag(argv, '--all-sources');
+    setResponseContext({ command: 'unsuppress', list });
+    const payload = { list, value, whereReason, valueType, reason, dryRun, allSources };
+    const delegated = await callServeAction('unsuppress', payload, list);
+    if (delegated) {
+      out()(delegated);
+      return;
+    }
+    out()(unsuppressCommand(payload));
     return;
   }
 
