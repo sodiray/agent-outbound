@@ -66,6 +66,7 @@ import {
 } from '../policy/canary-isolation.js';
 import { reconcileSequenceReachability } from '../policy/sequence-reachability-reconcile.js';
 import { runEventTurns } from './on-event-turns.js';
+import { withCommandProcessLimit } from '../runtime/providers/command-process.js';
 
 /** Reason recorded when a prior pass is re-executed because declared inputs moved. */
 export const REEXAMINED_INPUTS_CHANGED_REASON = 'reexamined:inputs_changed';
@@ -1314,7 +1315,10 @@ export const runPipelineDataflow = async ({
       return loader;
     };
 
-    await runDataflowCore({
+    // --concurrency bounds live tool processes, not only scheduler advancers:
+    // batch flushes run concurrently, and each runs its own per-step pool, so
+    // in-flight tool calls can exceed --concurrency without this bound.
+    await withCommandProcessLimit(globalConcurrency, () => runDataflowCore({
       records: rows,
       steps,
       concurrency: globalConcurrency,
@@ -1774,7 +1778,7 @@ export const runPipelineDataflow = async ({
       clearInterval(heartbeatTimer);
       await Promise.all(Array.from(loaders.values()).map((loader) => loader.flush()));
       await closeMcpClient();
-    });
+    }));
 
     if (reachesContacts) {
       // Reconcile only after all selected stages have had an opportunity to

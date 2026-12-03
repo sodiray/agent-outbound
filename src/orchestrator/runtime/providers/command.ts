@@ -1,11 +1,9 @@
-import { spawn } from 'node:child_process';
 import { externalOperationEnv } from '../external-operations.js';
 import type { CommandServerDef, CommandToolDef } from '../../lib/provider-registry.js';
 import { expandRegistryEnv } from '../../lib/provider-registry.js';
 import type { ProviderToolSchema, ToolProvider } from './types.js';
 import { formatErrorMessage } from '../../lib/error-format.js';
-
-const DEFAULT_TIMEOUT_MS = 60_000;
+import { commandTimeoutMs, runCommandProcess } from './command-process.js';
 
 const normalizeSlug = (value: unknown) => String(value || '').trim();
 
@@ -54,19 +52,20 @@ export const stderrTail = (stderr: string) => {
   return trimmed.length > 4000 ? trimmed.slice(-4000) : trimmed;
 };
 
-export type CommandOutput = {
-  stdout: string;
-  stderr: string;
-  code: number | null;
-  signal: NodeJS.Signals | null;
-};
+export type { CommandOutput } from './command-process.js';
 
+/**
+ * Run one tool command. The call settles only after the child, and its whole
+ * process group, are gone. A timeout kills the group (SIGTERM, then SIGKILL)
+ * before it rejects. Live tool processes are bounded process-wide; see
+ * command-process.ts.
+ */
 export const executeCommand = ({
   command,
   argv,
   cwd,
   env = {},
-  timeoutMs = DEFAULT_TIMEOUT_MS,
+  timeoutMs = commandTimeoutMs(),
   label,
 }: {
   command: string;
@@ -75,35 +74,7 @@ export const executeCommand = ({
   env?: Record<string, string | undefined>;
   timeoutMs?: number;
   label: string;
-}) => new Promise<CommandOutput>((resolve, reject) => {
-  const child = spawn(command, argv, {
-    cwd: cwd || undefined,
-    env: { ...process.env, ...env },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const stdout: Buffer[] = [];
-  const stderr: Buffer[] = [];
-  const timer = setTimeout(() => {
-    child.kill('SIGTERM');
-    reject(new Error(`${label} timed out after ${timeoutMs}ms.`));
-  }, timeoutMs);
-
-  child.stdout.on('data', (chunk) => stdout.push(Buffer.from(chunk)));
-  child.stderr.on('data', (chunk) => stderr.push(Buffer.from(chunk)));
-  child.on('error', (error) => {
-    clearTimeout(timer);
-    reject(new Error(`${label} failed to start: ${formatErrorMessage(error)}`));
-  });
-  child.on('close', (code, signal) => {
-    clearTimeout(timer);
-    resolve({
-      stdout: Buffer.concat(stdout).toString('utf8'),
-      stderr: Buffer.concat(stderr).toString('utf8'),
-      code,
-      signal,
-    });
-  });
-});
+}) => runCommandProcess({ command, argv, cwd, env, timeoutMs, label });
 
 export const executeJsonCommand = async (options: Parameters<typeof executeCommand>[0]) => {
   const output = await executeCommand(options);
@@ -200,7 +171,7 @@ export class CommandProvider implements ToolProvider {
         argv,
         cwd: this.server.cwd || undefined,
         env: { ...this.env, ...(options.env || {}), ...externalOperationEnv() },
-        timeoutMs: DEFAULT_TIMEOUT_MS,
+        timeoutMs: commandTimeoutMs(),
         label: `Command provider "${this.id}" tool "${slug}"`,
       });
     }
