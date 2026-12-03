@@ -601,9 +601,9 @@ export const memoizationHashesForResolvedInputs = ({
 };
 
 /**
- * The one exception to "the entire definition": keys of a `tool_call` enrich
- * step that only schedule its calls. None of them can change what a successful
- * call derives, so editing one must not void a memoized result.
+ * The one exception to "the entire definition": enrich step keys that only
+ * schedule its work. None of them can change what a successful call derives,
+ * so editing one must not void a memoized result.
  *
  * - `concurrency`: only the per-batch worker count handed to
  *   `mapWithConcurrency` (executeEnrichmentStepOnRecords, and the repair pass).
@@ -613,22 +613,60 @@ export const memoizationHashesForResolvedInputs = ({
  *   whether the runner re-reads the row before executing, but the hash is taken
  *   from that same row, so a different snapshot surfaces as an input change.
  *
- * Only `tool_call`, which never renders its step into a prompt: its call is
- * `tool` / `waterfall` / `fallback_tools`, `args`, `args_map` over the declared
- * `inputs`, then `output_map` / `outputs`. The generic model enrich path renders
- * the whole step definition into its system prompt (`step_json`,
- * actions/execute-step), so there every key, scheduling included, is prompt text.
+ * Excluded on two kinds of enrich step:
+ * - `tool_call`, which never renders its step into a prompt: its call is
+ *   `tool` / `waterfall` / `fallback_tools`, `args`, `args_map` over the
+ *   declared `inputs`, then `output_map` / `outputs`.
+ * - Generic model steps (see isModelEnrichStep). They render the step
+ *   definition into the system prompt (`step_json`, actions/execute-step), so
+ *   the keys are dropped from that prompt too (modelPromptStepConfig). The
+ *   fingerprint leaves out exactly what the prompt leaves out.
+ * Other dedicated enrich actions keep the whole definition: their handlers
+ * receive the step config and were not traced end to end.
  * `batch_size` / `batch_window_ms` / `window_ms` are not here: they are rejected
  * as unknown keys on an enrich step, so they never reach this definition.
  */
-const TOOL_CALL_SCHEDULING_ONLY_KEYS = ['concurrency', 'depends_on', 'runs_after'] as const;
+const ENRICH_SCHEDULING_ONLY_KEYS = ['concurrency', 'depends_on', 'runs_after'] as const;
 
-export const memoizationStepDefinition = (stepConfig: Record<string, unknown>): Record<string, unknown> => {
-  if (String(stepConfig?.action || '').trim().toLowerCase() !== 'tool_call') return stepConfig;
+/**
+ * Enrich actions that executeEnrichmentAction hands to their own handler.
+ * Every other action falls through to the generic model path
+ * (executeStepAction). Keep in step with that dispatch.
+ */
+const ENRICH_ACTIONS_WITH_OWN_HANDLER = new Set([
+  'decision_makers',
+  'email_verification',
+  'tool_call',
+  'linkedin_company_resolution',
+  'policy_apply',
+]);
+
+const enrichAction = (stepConfig: Record<string, unknown>) => String(stepConfig?.action || '').trim().toLowerCase();
+
+/** True when the step runs through the generic model path and its prompt. */
+export const isModelEnrichStep = (stepConfig: Record<string, unknown>) => !ENRICH_ACTIONS_WITH_OWN_HANDLER.has(enrichAction(stepConfig));
+
+const withoutSchedulingKeys = (stepConfig: Record<string, unknown>): Record<string, unknown> => {
   const definition = { ...stepConfig };
-  for (const key of TOOL_CALL_SCHEDULING_ONLY_KEYS) delete definition[key];
+  for (const key of ENRICH_SCHEDULING_ONLY_KEYS) delete definition[key];
   return definition;
 };
+
+/**
+ * The step config an enrich step's action receives. A model step's config is
+ * rendered whole into its system prompt as `step_json`, so it goes without the
+ * scheduling-only keys: they say nothing about the work. Any other action gets
+ * its config unchanged.
+ */
+export const modelPromptStepConfig = (stepConfig: Record<string, unknown>): Record<string, unknown> => (
+  isModelEnrichStep(stepConfig) ? withoutSchedulingKeys(stepConfig) : stepConfig
+);
+
+export const memoizationStepDefinition = (stepConfig: Record<string, unknown>): Record<string, unknown> => (
+  enrichAction(stepConfig) === 'tool_call' || isModelEnrichStep(stepConfig)
+    ? withoutSchedulingKeys(stepConfig)
+    : stepConfig
+);
 
 /**
  * `current` is written on execution. `legacy` is the fingerprint of the whole
@@ -1740,7 +1778,7 @@ export const executeEnrichmentStepOnRecords = async ({
         listDir,
         stepId: id,
         description: step?.description || id,
-        stepConfig,
+        stepConfig: modelPromptStepConfig(stepConfig),
         record: inputRecord,
         aiConfig: config?.ai || {},
         context: {
@@ -2340,7 +2378,7 @@ export const runEnrichment = async ({ listDir, stepId = '', where = '', limit = 
               listDir,
               stepId: id,
               description: step?.description || id,
-              stepConfig,
+              stepConfig: modelPromptStepConfig(stepConfig),
               record: inputRecord,
               aiConfig: config?.ai || {},
               context: {
