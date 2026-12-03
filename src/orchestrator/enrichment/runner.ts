@@ -669,10 +669,34 @@ export const memoizationStepDefinition = (stepConfig: Record<string, unknown>): 
 );
 
 /**
- * `current` is written on execution. `legacy` is the fingerprint of the whole
- * definition, scheduling keys included, as written before those keys were
- * excluded. It is accepted on read only, so the exclusion does not itself void
- * results memoized under a config that already set one of them.
+ * Definitions a result memoized before the scheduling-key exclusion may have
+ * been written under: the whole current definition minus each subset of the
+ * scheduling-only keys it sets (the empty subset is the whole definition; the
+ * full subset is what is written today, so it is left out). Before the
+ * exclusion, adding one of these keys voided results written without it, so a
+ * row written before `concurrency:` was added to a step that already had
+ * `depends_on` hashes the definition minus `concurrency` alone. Each candidate
+ * differs from the current definition only in scheduling-only keys. A changed
+ * value (concurrency 3 -> 5) is not recoverable: the old value is not known.
+ */
+const legacyMemoizationStepDefinitions = (stepConfig: Record<string, unknown>): Record<string, unknown>[] => {
+  if (memoizationStepDefinition(stepConfig) === stepConfig) return [];
+  const present = ENRICH_SCHEDULING_ONLY_KEYS.filter((key) => stepConfig[key] !== undefined);
+  const definitions: Record<string, unknown>[] = [];
+  for (let mask = 0; mask < (1 << present.length) - 1; mask += 1) {
+    const definition = { ...stepConfig };
+    present.forEach((key, index) => { if (mask & (1 << index)) delete definition[key]; });
+    definitions.push(definition);
+  }
+  return definitions;
+};
+
+/**
+ * `current` is written on execution. `legacy` are fingerprints of the
+ * definitions a pre-exclusion result may have been written under (see
+ * legacyMemoizationStepDefinitions). They are accepted on read only, so the
+ * exclusion does not itself void results memoized under an earlier config
+ * that differed only in scheduling-only keys.
  */
 const memoizationHashCandidates = ({
   stepConfig,
@@ -685,15 +709,13 @@ const memoizationHashCandidates = ({
 }) => {
   const inputs = memoizationInputValuesForRecord({ stepConfig, record });
   const execution_config = executionConfig || {};
+  const hashFor = (step: Record<string, unknown>) => memoizationHashesForResolvedInputs({
+    inputs,
+    stepDefinition: { step, execution_config },
+  });
   return {
-    current: memoizationHashesForResolvedInputs({
-      inputs,
-      stepDefinition: { step: memoizationStepDefinition(stepConfig), execution_config },
-    }),
-    legacy: memoizationHashesForResolvedInputs({
-      inputs,
-      stepDefinition: { step: stepConfig, execution_config },
-    }),
+    current: hashFor(memoizationStepDefinition(stepConfig)),
+    legacy: legacyMemoizationStepDefinitions(stepConfig).map(hashFor),
   };
 };
 
@@ -719,12 +741,12 @@ export const isMemoizationFresh = ({
   force?: boolean;
 }) => {
   if (force || !cached) return false;
-  // Explicit hashes are the caller's whole contract. Otherwise accept either
-  // the current fingerprint or the pre-exclusion one; see memoizationHashCandidates.
+  // Explicit hashes are the caller's whole contract. Otherwise accept the
+  // current fingerprint or a pre-exclusion one; see memoizationHashCandidates.
   const accepted = hashes
     ? [hashes]
     : stepConfig && record
-    ? (({ current, legacy }) => [current, legacy])(memoizationHashCandidates({ stepConfig, record, executionConfig }))
+    ? (({ current, legacy }) => [current, ...legacy])(memoizationHashCandidates({ stepConfig, record, executionConfig }))
     : [];
   const depHash = String(cached.dep_hash || '');
   const policyHash = String(cached.policy_hash || '');
