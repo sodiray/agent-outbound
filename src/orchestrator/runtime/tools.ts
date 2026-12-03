@@ -6,6 +6,7 @@ import type { ProviderToolSchema, ToolProvider } from './providers/types.js';
 import { isCommandServerProvider } from '../lib/provider-registry.js';
 import { formatErrorMessage } from '../lib/error-format.js';
 import { isBudgetExceededError } from './contract.js';
+import { carryProviderCallTimeout } from '../lib/provider-retry.js';
 import type { ToolEffectDeclaration } from '../policy/tool-effects.js';
 
 export type ToolSpec = {
@@ -142,7 +143,7 @@ const loadToolsWithProvider = async (
         } catch (error) {
           if (isBudgetExceededError(error)) throw error;
           if (error instanceof Error && error.name === 'MonidProviderError') throw error;
-          throw new Error(`${provider.id}:${schema.slug}: ${formatErrorMessage(error)}`);
+          throw carryProviderCallTimeout(error, new Error(`${provider.id}:${schema.slug}: ${formatErrorMessage(error)}`));
         }
       },
     });

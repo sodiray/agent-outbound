@@ -107,6 +107,30 @@ export const isRetryableProviderError = (error: unknown): boolean => {
   );
 };
 
+/**
+ * Set on a provider call abandoned at its deadline (CommandTimeoutError). A
+ * timed-out call may already have done, and billed, its work before it was
+ * killed, so it is not re-attempted in-process. It stays retryable: it is not
+ * non-retryable, so a later run tries the record again. The flag is not message
+ * text, so classification by message and `formatErrorMessage` are unchanged.
+ */
+export const PROVIDER_CALL_TIMED_OUT = 'provider_call_timed_out';
+
+export const providerCallTimedOut = (error: unknown): boolean => (
+  Boolean(error)
+  && typeof error === 'object'
+  && (error as Record<string, unknown>)[PROVIDER_CALL_TIMED_OUT] === true
+);
+
+export const markProviderCallTimedOut = <T extends Error>(error: T): T => (
+  Object.assign(error, { [PROVIDER_CALL_TIMED_OUT]: true })
+);
+
+/** For wrappers that rethrow a new Error: keep the timeout flag of the error they wrap. */
+export const carryProviderCallTimeout = <T extends Error>(from: unknown, to: T): T => (
+  providerCallTimedOut(from) ? markProviderCallTimedOut(to) : to
+);
+
 /** True when the error carries a non-empty Retry-After (rate-limit deferral). */
 export const providerRetryAfter = (error: unknown): string => (
   error

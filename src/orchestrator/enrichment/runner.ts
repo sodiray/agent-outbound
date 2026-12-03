@@ -27,6 +27,7 @@ import { nullableBoolean, nullableNumber, nullableString } from '../actions/sche
 import { formatErrorMessage } from '../lib/error-format.js';
 import {
   isNonRetryableProviderError,
+  providerCallTimedOut,
   providerRetryAfter,
 } from '../lib/provider-retry.js';
 import { toolSpecNeedsMcp, type ToolCatalog, type ToolSpec } from '../runtime/tools.js';
@@ -2003,11 +2004,14 @@ export const executeEnrichmentStepOnRecords = async ({
       }
       // Non-retryable client errors (4xx except 429): record failed once, write
       // staleness, never re-attempt the identical request. Retry-After / side-
-      // effecting steps also skip the in-process second attempt (retry later or
-      // deliberate re-run). Unknown errors keep the historical second attempt.
+      // effecting steps / timed-out tool calls also skip the in-process second
+      // attempt: the failure clears staleness, so a later run retries the record.
+      // A timed-out call may have done and billed its work before it was killed,
+      // so retrying it at once pays twice. Unknown errors keep the historical
+      // second attempt.
       const authorDeclaredSideEffect = (step as { side_effecting?: unknown })?.side_effecting === true;
       const nonRetryable = isNonRetryableProviderError(error);
-      const deferred = Boolean(providerRetryAfter(error)) || authorDeclaredSideEffect;
+      const deferred = Boolean(providerRetryAfter(error)) || authorDeclaredSideEffect || providerCallTimedOut(error);
       if (nonRetryable || deferred) {
         recordFailure({
           error,

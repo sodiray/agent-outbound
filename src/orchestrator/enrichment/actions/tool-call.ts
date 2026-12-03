@@ -4,7 +4,7 @@ import { collectProviderToolUsage } from '../../runtime/providers/usage.js';
 import { isBudgetExceededError } from '../../runtime/contract.js';
 import { assertToolCallEffectsAllowed } from '../../policy/tool-effects.js';
 import { readConfig } from '../../lib/config.js';
-import { isRetryableProviderError } from '../../lib/provider-retry.js';
+import { isRetryableProviderError, markProviderCallTimedOut, providerCallTimedOut } from '../../lib/provider-retry.js';
 import { stageInputRecord } from '../../lib/stage-inputs.js';
 
 type ToolCallActionInput = {
@@ -425,6 +425,7 @@ export const runProviderWaterfall = async ({
   const errors: string[] = [];
   let usageAcc: Record<string, unknown> | null = null;
   let lastError: unknown = null;
+  let timedOut = false;
 
   for (let i = 0; i < chain.length; i += 1) {
     const toolSpec = chain[i];
@@ -442,6 +443,7 @@ export const runProviderWaterfall = async ({
     } catch (error) {
       lastError = error;
       if (isBudgetExceededError(error)) throw error;
+      if (providerCallTimedOut(error)) timedOut = true;
       const detail = String((error as Error)?.message || error);
       errors.push(`${label}: ${detail}`);
       if (externalSend) break;
@@ -461,7 +463,10 @@ export const runProviderWaterfall = async ({
   const summary = errors.length > 0
     ? errors.join(' | ')
     : String((lastError as Error)?.message || lastError || 'all tools failed');
-  throw new Error(
+  const exhausted = new Error(
     `tool_call:${stepId}: provider waterfall exhausted after [${attempts.join(' → ')}]: ${summary}`,
   );
+  // Re-running the chain would re-run the call that timed out, so the whole
+  // failure counts as timed out (no in-process second attempt).
+  throw timedOut ? markProviderCallTimedOut(exhausted) : exhausted;
 };

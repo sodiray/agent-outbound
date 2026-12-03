@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { formatErrorMessage } from '../../lib/error-format.js';
+import { markProviderCallTimedOut } from '../../lib/provider-retry.js';
 
 /**
  * Process lifecycle for command-provider tools.
@@ -187,12 +188,17 @@ export type RunCommandOptions = {
   label: string;
 };
 
+/**
+ * Carries `provider_call_timed_out` (lib/provider-retry.ts): the enrich runner
+ * does not re-attempt a timed-out call in-process, but a later run does.
+ */
 export class CommandTimeoutError extends Error {
   timeoutMs: number;
   constructor(label: string, timeoutMs: number) {
     super(`${label} timed out after ${timeoutMs}ms.`);
     this.name = 'CommandTimeoutError';
     this.timeoutMs = timeoutMs;
+    markProviderCallTimedOut(this);
   }
 }
 
