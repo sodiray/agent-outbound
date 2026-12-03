@@ -1,5 +1,6 @@
 import { AgentOutboundError } from '../contract.js';
 import { formatErrorMessage } from '../../lib/error-format.js';
+import { carryProviderCallTimeout } from '../../lib/provider-retry.js';
 import { executeJsonCommand } from './command.js';
 import type {
   ProviderParameterLocation,
@@ -406,7 +407,7 @@ export class MonidProvider implements ToolProvider {
       }
       return payload;
     } catch (error) {
-      throw monidProviderError(`${label} failed: ${formatErrorMessage(error)}`);
+      throw carryProviderCallTimeout(error, monidProviderError(`${label} failed: ${formatErrorMessage(error)}`));
     }
   }
 
