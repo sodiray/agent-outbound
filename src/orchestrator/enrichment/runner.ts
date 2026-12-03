@@ -599,7 +599,43 @@ export const memoizationHashesForResolvedInputs = ({
   };
 };
 
-const memoizationHashes = ({
+/**
+ * The one exception to "the entire definition": keys of a `tool_call` enrich
+ * step that only schedule its calls. None of them can change what a successful
+ * call derives, so editing one must not void a memoized result.
+ *
+ * - `concurrency`: only the per-batch worker count handed to
+ *   `mapWithConcurrency` (executeEnrichmentStepOnRecords, and the repair pass).
+ *   Each worker reads and writes only its own record.
+ * - `depends_on` / `runs_after`: DAG ordering (dataflow `deps`, the repair
+ *   pass's level order and missing-dependency skip). `depends_on` also decides
+ *   whether the runner re-reads the row before executing, but the hash is taken
+ *   from that same row, so a different snapshot surfaces as an input change.
+ *
+ * Only `tool_call`, which never renders its step into a prompt: its call is
+ * `tool` / `waterfall` / `fallback_tools`, `args`, `args_map` over the declared
+ * `inputs`, then `output_map` / `outputs`. The generic model enrich path renders
+ * the whole step definition into its system prompt (`step_json`,
+ * actions/execute-step), so there every key, scheduling included, is prompt text.
+ * `batch_size` / `batch_window_ms` / `window_ms` are not here: they are rejected
+ * as unknown keys on an enrich step, so they never reach this definition.
+ */
+const TOOL_CALL_SCHEDULING_ONLY_KEYS = ['concurrency', 'depends_on', 'runs_after'] as const;
+
+export const memoizationStepDefinition = (stepConfig: Record<string, unknown>): Record<string, unknown> => {
+  if (String(stepConfig?.action || '').trim().toLowerCase() !== 'tool_call') return stepConfig;
+  const definition = { ...stepConfig };
+  for (const key of TOOL_CALL_SCHEDULING_ONLY_KEYS) delete definition[key];
+  return definition;
+};
+
+/**
+ * `current` is written on execution. `legacy` is the fingerprint of the whole
+ * definition, scheduling keys included, as written before those keys were
+ * excluded. It is accepted on read only, so the exclusion does not itself void
+ * results memoized under a config that already set one of them.
+ */
+const memoizationHashCandidates = ({
   stepConfig,
   record,
   executionConfig,
@@ -607,13 +643,26 @@ const memoizationHashes = ({
   stepConfig: Record<string, unknown>;
   record: Record<string, unknown>;
   executionConfig?: Record<string, unknown>;
-}) => memoizationHashesForResolvedInputs({
-  inputs: memoizationInputValuesForRecord({ stepConfig, record }),
-  stepDefinition: {
-    step: stepConfig,
-    execution_config: executionConfig || {},
-  },
-});
+}) => {
+  const inputs = memoizationInputValuesForRecord({ stepConfig, record });
+  const execution_config = executionConfig || {};
+  return {
+    current: memoizationHashesForResolvedInputs({
+      inputs,
+      stepDefinition: { step: memoizationStepDefinition(stepConfig), execution_config },
+    }),
+    legacy: memoizationHashesForResolvedInputs({
+      inputs,
+      stepDefinition: { step: stepConfig, execution_config },
+    }),
+  };
+};
+
+const memoizationHashes = (args: {
+  stepConfig: Record<string, unknown>;
+  record: Record<string, unknown>;
+  executionConfig?: Record<string, unknown>;
+}) => memoizationHashCandidates(args).current;
 
 export const isMemoizationFresh = ({
   cached,
@@ -631,11 +680,16 @@ export const isMemoizationFresh = ({
   force?: boolean;
 }) => {
   if (force || !cached) return false;
-  const resolvedHashes = hashes || (stepConfig && record
-    ? memoizationHashes({ stepConfig, record, executionConfig })
-    : undefined);
-  if (!resolvedHashes) return false;
-  if (String(cached.dep_hash || '') !== resolvedHashes.depHash || String(cached.policy_hash || '') !== resolvedHashes.policyHash) return false;
+  // Explicit hashes are the caller's whole contract. Otherwise accept either
+  // the current fingerprint or the pre-exclusion one; see memoizationHashCandidates.
+  const accepted = hashes
+    ? [hashes]
+    : stepConfig && record
+    ? (({ current, legacy }) => [current, legacy])(memoizationHashCandidates({ stepConfig, record, executionConfig }))
+    : [];
+  const depHash = String(cached.dep_hash || '');
+  const policyHash = String(cached.policy_hash || '');
+  if (!accepted.some((candidate) => depHash === candidate.depHash && policyHash === candidate.policyHash)) return false;
   const ttl = Number(cached.cache_ttl_seconds || 0);
   if (ttl <= 0) return true;
   const updatedAt = new Date(String(cached.updated_at || 0)).getTime();
