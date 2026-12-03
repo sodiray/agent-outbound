@@ -924,8 +924,9 @@ export const migrateContentAddressedEvidence = ({ db }: { db: SqliteDatabase }):
     };
     const nextObservationsJson = JSON.stringify(nextObservationStore);
     const legacyHasValues = legacyColumns.some((column) => String(row[column] || '').trim() !== '');
-    const needsWrite = legacySnapshots.length > 0
-      || legacyHasValues
+    // Already-canonical snapshots in observations_json.snapshots are not legacy:
+    // counting them forced a rewrite of every row with any snapshot on every run.
+    const needsWrite = legacyHasValues
       || String(row.observations_json || '') !== nextObservationsJson;
     if (!needsWrite) return count;
     const assignments = ['observations_json = @observations_json', ...legacyColumns.map((column) => `${column} = @empty`)];
@@ -1525,10 +1526,22 @@ export const ensureDataAccessViews = ({ db }) => {
   ensureDataAccessViewsInternal(db);
 };
 
-const openDb = ({ dbPath, readonly = false }) => {
-  const db = openRawDb({ dbPath, readonly });
-  if (!readonly) {
-    db.exec(SCHEMA_SQL);
+/**
+ * The writable-open schema pass: table DDL, additive column/index compatibility,
+ * one-time legacy data migrations, and the data-access views. Every step is
+ * idempotent, but several read or rewrite whole tables, so the pass runs once
+ * per DB per pass fingerprint instead of on every open.
+ *
+ * The fingerprint covers SCHEMA_SQL, OPEN_SCHEMA_PASS_REVISION and the source of
+ * every step below, so editing any step re-runs the pass once on each existing
+ * DB. A behavior change that lives only in a helper a step calls (not in the
+ * step's own source) must bump OPEN_SCHEMA_PASS_REVISION.
+ */
+const OPEN_SCHEMA_PASS_REVISION = 1;
+
+const openSchemaPassSteps: Array<(db: any) => unknown> = [
+  (db) => db.exec(SCHEMA_SQL),
+  (db) => {
     try { db.exec("ALTER TABLE records ADD COLUMN mail_last_cost_cents INTEGER DEFAULT 0"); } catch {}
     try { db.exec("ALTER TABLE run_state ADD COLUMN step_index INTEGER DEFAULT 0"); } catch {}
     try { db.exec("ALTER TABLE run_state ADD COLUMN step_total INTEGER DEFAULT 0"); } catch {}
@@ -1540,22 +1553,68 @@ const openDb = ({ dbPath, readonly = false }) => {
     try { db.exec("ALTER TABLE search_tasks ADD COLUMN last_error TEXT DEFAULT ''"); } catch {}
     try { db.exec("ALTER TABLE notification_deliveries ADD COLUMN available_at TEXT NOT NULL DEFAULT ''"); } catch {}
     try { db.exec("UPDATE notification_deliveries SET available_at = created_at WHERE available_at = ''"); } catch {}
-    ensureRecordCompatibility(db);
-    migrateScoreStageData({ db });
-    ensurePipelineEventCompatibility(db);
-    ensureChannelEventCompatibility(db);
-    ensureStalenessCompatibility(db);
-    ensureScoreEventCompatibility(db);
-    ensureContactCompatibility(db);
-    ensureSuppressionCompatibility(db);
-    ensureInboundMessageCompatibility(db);
-    ensureTerritoryCompatibility(db);
-    ensureDraftCompatibility(db);
-    ensureLiveInteractionLedgerCompatibility(db);
-    migrateContentAddressedEvidence({ db });
-    ensureDataAccessViewsInternal(db);
+  },
+  ensureRecordCompatibility,
+  (db) => migrateScoreStageData({ db }),
+  ensurePipelineEventCompatibility,
+  ensureChannelEventCompatibility,
+  ensureStalenessCompatibility,
+  ensureScoreEventCompatibility,
+  ensureContactCompatibility,
+  ensureSuppressionCompatibility,
+  ensureInboundMessageCompatibility,
+  ensureTerritoryCompatibility,
+  ensureDraftCompatibility,
+  ensureLiveInteractionLedgerCompatibility,
+  (db) => migrateContentAddressedEvidence({ db }),
+  ensureDataAccessViewsInternal,
+];
+
+export const OPEN_SCHEMA_PASS_FINGERPRINT = createHash('sha256').update([
+  `revision:${OPEN_SCHEMA_PASS_REVISION}`,
+  SCHEMA_SQL,
+  ...openSchemaPassSteps.map((step) => step.toString()),
+  // Steps wrapped in a lambda above: fingerprint their bodies, not the wrapper.
+  migrateContentAddressedEvidence.toString(),
+  migrateScoreStageData.toString(),
+].join('\n\u0000\n')).digest('hex');
+
+/**
+ * The stamp kept in PRAGMA user_version: the pass fingerprint bound to SQLite's
+ * schema cookie (PRAGMA schema_version) as it stood when the pass finished. Any
+ * schema change made outside the pass — an older AO binary's ALTER, a column a
+ * config step added, a hand edit — moves the cookie, so the next writable open
+ * re-runs the pass once. A DB that never had the pass has user_version 0, which
+ * no stamp equals (stamps are positive 31-bit integers).
+ */
+const openSchemaPassStamp = (db: any): number => {
+  const cookie = Number(db.pragma('schema_version', { simple: true }) || 0);
+  const value = createHash('sha256')
+    .update(`${OPEN_SCHEMA_PASS_FINGERPRINT}:${cookie}`)
+    .digest()
+    .readUInt32BE(0) & 0x7fffffff;
+  return value === 0 ? 1 : value;
+};
+
+const openSchemaPassIsCurrent = (db: any): boolean => {
+  try {
+    return Number(db.pragma('user_version', { simple: true }) || 0) === openSchemaPassStamp(db);
+  } catch {
+    return false;
   }
-  return db;
+};
+
+/**
+ * Run the schema pass unless this DB already carries the current stamp. The
+ * stamp is written only after every step succeeded, and never while canary
+ * isolation scopes the whole-corpus backfills to an allowlist (a scoped pass is
+ * partial by design, so it must run again once isolation is lifted).
+ */
+const runOpenSchemaPass = (db: any) => {
+  if (openSchemaPassIsCurrent(db)) return;
+  for (const step of openSchemaPassSteps) step(db);
+  if (canaryScopedRecordIds(db) !== null) return;
+  db.pragma(`user_version = ${openSchemaPassStamp(db)}`);
 };
 
 /**
@@ -1589,34 +1648,7 @@ export const openListDb = ({ listDir, readonly = false }) => {
     (db as any).__ao_list_dir = String(listDir || '');
     (db as any).__ao_readonly = Boolean(readonly);
   }
-  if (!readonly) {
-    db.exec(SCHEMA_SQL);
-    try { db.exec("ALTER TABLE records ADD COLUMN mail_last_cost_cents INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE run_state ADD COLUMN step_index INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE run_state ADD COLUMN step_total INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN pages_fetched INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN total_seen INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN new_unique INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN last_run_at TEXT DEFAULT ''"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN attempt_count INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN last_error TEXT DEFAULT ''"); } catch {}
-    try { db.exec("ALTER TABLE notification_deliveries ADD COLUMN available_at TEXT NOT NULL DEFAULT ''"); } catch {}
-    try { db.exec("UPDATE notification_deliveries SET available_at = created_at WHERE available_at = ''"); } catch {}
-    ensureRecordCompatibility(db);
-    migrateScoreStageData({ db });
-    ensurePipelineEventCompatibility(db);
-    ensureChannelEventCompatibility(db);
-    ensureStalenessCompatibility(db);
-    ensureScoreEventCompatibility(db);
-    ensureContactCompatibility(db);
-    ensureSuppressionCompatibility(db);
-    ensureInboundMessageCompatibility(db);
-    ensureTerritoryCompatibility(db);
-    ensureDraftCompatibility(db);
-    ensureLiveInteractionLedgerCompatibility(db);
-    migrateContentAddressedEvidence({ db });
-    ensureDataAccessViewsInternal(db);
-  }
+  if (!readonly) runOpenSchemaPass(db);
   return db;
 };
 

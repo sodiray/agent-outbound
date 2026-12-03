@@ -3,7 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { readConfig } from '../orchestrator/lib/config.js';
 import { validateWhereSql } from '../orchestrator/lib/sql-safety.js';
-import { ensureDataAccessViews, getRecordById, listContactsByRecord, listFieldOverridesForRecord, openListDb } from '../orchestrator/runtime/db.js';
+import { getRecordById, listContactsByRecord, listFieldOverridesForRecord, openListDb } from '../orchestrator/runtime/db.js';
 import { leadStatus } from '../orchestrator/runtime/status.js';
 import { listCommandDefinitions } from '../orchestrator/runtime/describe.js';
 import { AgentOutboundError } from '../orchestrator/runtime/contract.js';
@@ -109,13 +109,12 @@ const runPagedReadQuery = ({ db, sql, limit, cursor = '' }: { db: any; sql: stri
   };
 };
 
+// A writable open runs the schema pass (views included) when this DB has not
+// had it at the current fingerprint; otherwise it is a cheap no-op. Rebuilding
+// the views unconditionally here took a write lock and bumped schema_version on
+// every query, invalidating concurrent writers' prepared statements.
 const ensureViews = (listDir: string) => {
-  const writable = openListDb({ listDir, readonly: false });
-  try {
-    ensureDataAccessViews({ db: writable });
-  } finally {
-    writable.close();
-  }
+  openListDb({ listDir, readonly: false }).close();
 };
 
 const csvEscape = (value: any) => {
