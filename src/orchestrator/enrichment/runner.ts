@@ -628,23 +628,10 @@ export const memoizationHashesForResolvedInputs = ({
  */
 const ENRICH_SCHEDULING_ONLY_KEYS = ['concurrency', 'depends_on', 'runs_after'] as const;
 
-/**
- * Enrich actions that executeEnrichmentAction hands to their own handler.
- * Every other action falls through to the generic model path
- * (executeStepAction). Keep in step with that dispatch.
- */
-const ENRICH_ACTIONS_WITH_OWN_HANDLER = new Set([
-  'decision_makers',
-  'email_verification',
-  'tool_call',
-  'linkedin_company_resolution',
-  'policy_apply',
-]);
-
 const enrichAction = (stepConfig: Record<string, unknown>) => String(stepConfig?.action || '').trim().toLowerCase();
 
 /** True when the step runs through the generic model path and its prompt. */
-export const isModelEnrichStep = (stepConfig: Record<string, unknown>) => !ENRICH_ACTIONS_WITH_OWN_HANDLER.has(enrichAction(stepConfig));
+export const isModelEnrichStep = (stepConfig: Record<string, unknown>) => dedicatedEnrichActionHandler(enrichAction(stepConfig)) === null;
 
 const withoutSchedulingKeys = (stepConfig: Record<string, unknown>): Record<string, unknown> => {
   const definition = { ...stepConfig };
@@ -1362,34 +1349,7 @@ export const countEnrichWorkForStep = ({ db, listDir = '', config = {}, step, st
   return result;
 };
 
-export const executeEnrichmentAction = async ({
-  db,
-  mcp,
-  listDir,
-  stepId,
-  description,
-  stepConfig,
-  record,
-  aiConfig,
-  context,
-  fitModel,
-  treatmentBands,
-  treatmentStrategy,
-  priority,
-  identityConfidence,
-  phoneConfidence,
-  buyerConfidence,
-  mailConfidence,
-  actionConfidence,
-  reachability,
-  candidateTier,
-  enrichmentRepair,
-  enrichmentBudget,
-  contactPolicy,
-  outputSchema,
-  toolCatalog,
-  emailVerificationProvider,
-}: {
+export type EnrichmentActionArgs = {
   db?: Parameters<typeof upsertContact>[0]['db'];
   mcp: Client | null;
   listDir: string;
@@ -1416,39 +1376,19 @@ export const executeEnrichmentAction = async ({
   outputSchema: z.ZodTypeAny;
   toolCatalog?: ToolCatalog;
   emailVerificationProvider?: EmailVerificationProvider;
-}) => {
-  const action = String(stepConfig?.action || '').trim().toLowerCase();
-  const fixtureMode = String(process.env.AO_PIPELINE_FIXTURE || process.env.AO_STEP_FIXTURE || '').trim() === '1';
+};
 
-  // Pre-provider spend gate: when a tiered record is already over its enrichment
-  // ceiling, skip tool_call / model generate / decision_makers without calling the provider.
-  // Check-then-act only — safe because dataflow serialises steps per record (see
-  // evaluateEnrichmentCeilingGate / runDataflowCore). Not the mailbox-cap pattern.
-  if (!fixtureMode) {
-    const gate = evaluateEnrichmentCeilingGate({ db, record, stepConfig, enrichmentBudget });
-    if (gate.apply && !gate.within_budget) {
-      const reason = (gate.reason || 'enrichment_ceiling') as EnrichmentBudgetSkipReason;
-      const detail = String(gate.detail || reason);
-      return {
-        outputs: {},
-        artifacts: {
-          skipped: true,
-          reason,
-          enrichment_usd: gate.enrichment_usd,
-          ceiling: gate.ceiling,
-          step_id: stepId,
-        },
-        usage: zeroUsage(),
-        model: '',
-        provider: 'cost_blocked',
-        skipped: true as const,
-        skip_reason: reason,
-        skip_detail: detail,
-      };
-    }
-  }
+type DedicatedEnrichActionArgs = EnrichmentActionArgs & { action: string; fixtureMode: boolean };
 
-  if (action === 'decision_makers') {
+/**
+ * Enrich actions with their own handler, keyed by `action`. executeEnrichmentAction
+ * dispatches through this table, and isModelEnrichStep classifies from it, so a
+ * dedicated action added here is both dispatched and excluded from the generic
+ * model path (its prompt and memo fingerprint rules) — they cannot drift apart.
+ * Every other action falls through to the generic model path (executeStepAction).
+ */
+const ENRICH_ACTION_HANDLERS = {
+  decision_makers: async ({ action, fixtureMode, db, mcp, listDir, stepId, stepConfig, record, aiConfig, contactPolicy }: DedicatedEnrichActionArgs) => {
     if (fixtureMode) {
       const outputs: Record<string, unknown> = {
         decision_makers_json: record.decision_makers_json
@@ -1478,8 +1418,8 @@ export const executeEnrichmentAction = async ({
       contactPolicy,
       aiConfig,
     });
-  }
-  if (action === 'email_verification') {
+  },
+  email_verification: async ({ db, stepId, stepConfig, record, contactPolicy, emailVerificationProvider }: DedicatedEnrichActionArgs) => {
     return executeEmailVerificationAction({
       db,
       stepId,
@@ -1488,8 +1428,8 @@ export const executeEnrichmentAction = async ({
       contactPolicy,
       emailVerificationProvider,
     });
-  }
-  if (action === 'tool_call') {
+  },
+  tool_call: async ({ mcp, listDir, stepId, stepConfig, record, toolCatalog }: DedicatedEnrichActionArgs) => {
     return executeToolCallAction({
       mcp,
       listDir,
@@ -1498,8 +1438,8 @@ export const executeEnrichmentAction = async ({
       record,
       toolCatalog,
     });
-  }
-  if (action === 'linkedin_company_resolution') {
+  },
+  linkedin_company_resolution: async ({ action, fixtureMode, db, listDir, stepConfig, record, aiConfig, context }: DedicatedEnrichActionArgs) => {
     if (fixtureMode) {
       const outputs: Record<string, unknown> = {
         company_resolution: record.company_resolution || 'resolved',
@@ -1526,8 +1466,8 @@ export const executeEnrichmentAction = async ({
         ? context.source_identity.map((field) => String(field || '').trim()).filter(Boolean)
         : [],
     });
-  }
-  if (action === 'policy_apply') {
+  },
+  policy_apply: async ({ db, listDir, record, context, fitModel, treatmentBands, treatmentStrategy, priority, identityConfidence, phoneConfidence, buyerConfidence, mailConfidence, actionConfidence, reachability, candidateTier, enrichmentRepair, enrichmentBudget, contactPolicy }: DedicatedEnrichActionArgs) => {
     const { applyOutboundPolicy, loadCampaignContactsFromDb, hydrateRecordCostLedger } = await import('../policy/index.js');
     const rowId = String(record._row_id || record.id || '');
     const contacts = db ? loadCampaignContactsFromDb(db, rowId) : [];
@@ -1587,7 +1527,67 @@ export const executeEnrichmentAction = async ({
       model: '',
       provider: 'policy',
     };
+  },
+} satisfies Record<string, (args: DedicatedEnrichActionArgs) => Promise<unknown>>;
+
+export type DedicatedEnrichAction = keyof typeof ENRICH_ACTION_HANDLERS;
+
+export const DEDICATED_ENRICH_ACTIONS = Object.freeze(Object.keys(ENRICH_ACTION_HANDLERS) as DedicatedEnrichAction[]);
+
+const dedicatedEnrichActionHandler = (action: string) => (
+  Object.prototype.hasOwnProperty.call(ENRICH_ACTION_HANDLERS, action)
+    ? ENRICH_ACTION_HANDLERS[action as DedicatedEnrichAction]
+    : null
+);
+
+export const executeEnrichmentAction = async (args: EnrichmentActionArgs) => {
+  const {
+    db,
+    mcp,
+    listDir,
+    stepId,
+    description,
+    stepConfig,
+    record,
+    aiConfig,
+    context,
+    enrichmentBudget,
+    outputSchema,
+    toolCatalog,
+  } = args;
+  const action = String(stepConfig?.action || '').trim().toLowerCase();
+  const fixtureMode = String(process.env.AO_PIPELINE_FIXTURE || process.env.AO_STEP_FIXTURE || '').trim() === '1';
+
+  // Pre-provider spend gate: when a tiered record is already over its enrichment
+  // ceiling, skip tool_call / model generate / decision_makers without calling the provider.
+  // Check-then-act only — safe because dataflow serialises steps per record (see
+  // evaluateEnrichmentCeilingGate / runDataflowCore). Not the mailbox-cap pattern.
+  if (!fixtureMode) {
+    const gate = evaluateEnrichmentCeilingGate({ db, record, stepConfig, enrichmentBudget });
+    if (gate.apply && !gate.within_budget) {
+      const reason = (gate.reason || 'enrichment_ceiling') as EnrichmentBudgetSkipReason;
+      const detail = String(gate.detail || reason);
+      return {
+        outputs: {},
+        artifacts: {
+          skipped: true,
+          reason,
+          enrichment_usd: gate.enrichment_usd,
+          ceiling: gate.ceiling,
+          step_id: stepId,
+        },
+        usage: zeroUsage(),
+        model: '',
+        provider: 'cost_blocked',
+        skipped: true as const,
+        skip_reason: reason,
+        skip_detail: detail,
+      };
+    }
   }
+
+  const dedicatedHandler = dedicatedEnrichActionHandler(action);
+  if (dedicatedHandler) return dedicatedHandler({ ...args, action, fixtureMode });
   // Generic model/research enrich under fixture: no model spend; typed declared outputs.
   if (fixtureMode) {
     const declared = (stepConfig?.outputs && typeof stepConfig.outputs === 'object' ? stepConfig.outputs : {}) as Record<string, unknown>;
