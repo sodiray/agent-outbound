@@ -430,10 +430,9 @@ const callsAcrossEdit = (before, after) => withDb(async ({ db, root }) => {
 });
 
 // Scheduling-only keys decide how many calls run at once and in what order, not
-// what a call receives. A tool_call result survives editing them (a re-run
-// re-bills a paid tool for every record already through the step). A model
-// enrich step renders its whole definition into its prompt, so the same edit
-// re-runs it.
+// what a call receives or what a model step's prompt says (they are left out of
+// its step_json). Editing one keeps a memoized result on both kinds of step: a
+// re-run re-bills every record already through the step.
 const schedulingEdits = [
   ['adding concurrency', (step) => step, (step) => ({ ...step, concurrency: 3 })],
   ['changing concurrency', (step) => ({ ...step, concurrency: 3 }), (step) => ({ ...step, concurrency: 5 })],
@@ -443,26 +442,37 @@ const schedulingEdits = [
 ];
 
 for (const [edit, before, after] of schedulingEdits) {
-  test(`${edit} keeps a memoized tool_call result and re-runs a memoized model enrich step`, async () => {
+  test(`${edit} keeps a memoized tool_call result and a memoized model enrich result`, async () => {
     assert.equal(await callsAcrossEdit(before(toolCallStep()), after(toolCallStep())), 1, 'tool_call must be a memoization hit');
-    assert.equal(await callsAcrossEdit(before(memoizedStep()), after(memoizedStep())), 2, 'model enrich step must re-run');
+    assert.equal(await callsAcrossEdit(before(memoizedStep()), after(memoizedStep())), 1, 'model enrich step must be a memoization hit');
   });
 }
 
-// Every other key is part of what the call is, so editing it re-runs the step.
-// The base carries `concurrency: 3`, as live tool_call steps do, so the
-// exclusion is exercised alongside the material edit.
-const materialToolCallEdits = [
-  ['args_map', { args_map: { site_url: 'website' } }],
-  ['outputs', { outputs: { lookup_result: { type: 'string', description: 'Fetched homepage text.' } } }],
-  ['output_map', { output_map: { lookup_result: 'data.value' } }],
-  ['description', { description: 'Fetch the homepage.' }],
+// The model step's prompt renders the stepConfig its action receives
+// (step_json), so that config must leave out exactly what the fingerprint
+// leaves out. Actions with their own handler get their config untouched.
+const SCHEDULING = { concurrency: 3, depends_on: ['find_website'], runs_after: ['load_context'] };
+const handedConfigCases = [
+  ['a model enrich step', undefined, 'stripped'],
+  ...['tool_call', 'decision_makers', 'email_verification', 'linkedin_company_resolution', 'policy_apply']
+    .map((action) => [`action: ${action}`, action, 'unchanged']),
 ];
 
-for (const [key, edit] of materialToolCallEdits) {
-  test(`editing ${key} on a memoized tool_call step re-runs it`, async () => {
-    const base = toolCallStep({ concurrency: 3 });
-    assert.equal(await callsAcrossEdit(base, { ...base, ...edit }), 2);
+for (const [label, action, expected] of handedConfigCases) {
+  test(`${label} hands its action a step config with scheduling keys ${expected === 'stripped' ? 'removed and nothing else changed' : 'intact'}`, async () => {
+    const plain = memoizedStep({ ...(action ? { action } : {}), description: 'Classify the supplied website.', model: 'openrouter/anthropic/claude-haiku-4.5' });
+    const step = { ...plain, ...SCHEDULING };
+    let handed;
+    await withDb(({ db, root }) => execute({
+      db,
+      root,
+      step,
+      executeAction: async ({ stepConfig }) => {
+        handed = stepConfig;
+        return { outputs: { lookup_result: 'ok' }, usage: {} };
+      },
+    }));
+    assert.deepEqual(handed, expected === 'stripped' ? plain : step);
   });
 }
 
@@ -488,6 +498,82 @@ test('a tool_call result memoized under the full-definition hash (before the exc
     assert.equal(provider.calls, 1);
   });
 });
+
+// The live-lane pattern: `concurrency:` was added to steps that already had
+// `depends_on`, so their rows hash the current definition minus `concurrency`
+// alone. Each literal is the dep_hash the build that wrote those rows actually
+// wrote for the `written` step on this record (model steps: 5e74bc0, the last
+// build before they were stripped; tool_call: 322b71f, the last build before
+// they were). If one goes red, every such live row goes stale and re-bills.
+//
+// Every other key is part of what the call is (or, for a model step, what its
+// prompt says), so editing it re-runs the step: from a row written today and
+// from a pre-concurrency row alike. The steps carry `concurrency` and
+// `depends_on`, so the exclusion is active during each material edit.
+const PROMPT_BODY = 'Decide whether the business fits.\n';
+const preConcurrencyRows = [
+  {
+    kind: 'model enrich',
+    written: memoizedStep({ prompt_file: 'qualify.md', depends_on: ['find_website'] }),
+    hash: '262695ad251af8c52d0f0b86a95ebaae37c0094801d113373dfadc6512d883e4',
+    materialEdits: [
+      ['description (inline prompt)', (step) => ({ ...step, description: 'Classify the supplied website.' })],
+      ['model', (step) => ({ ...step, model: 'openrouter/anthropic/claude-sonnet-4.5' })],
+      ['outputs', (step) => ({ ...step, outputs: { lookup_result: { type: 'string', description: 'Qualification verdict.' } } })],
+      ['prompt_file body', (step, root) => { writeFileSync(join(root, 'qualify.md'), `${PROMPT_BODY}Only answer yes or no.\n`); return step; }],
+    ],
+  },
+  {
+    kind: 'tool_call',
+    written: toolCallStep({ depends_on: ['find_website'] }),
+    hash: 'b1ced8912ce933e9fe89a72abb1f0b90e5fb06ae46e8b6b259874be85345868a',
+    materialEdits: [
+      ['args_map', (step) => ({ ...step, args_map: { site_url: 'website' } })],
+      ['outputs', (step) => ({ ...step, outputs: { lookup_result: { type: 'string', description: 'Fetched homepage text.' } } })],
+      ['output_map', (step) => ({ ...step, output_map: { lookup_result: 'data.value' } })],
+      ['description', (step) => ({ ...step, description: 'Fetch the homepage.' })],
+    ],
+  },
+];
+
+/**
+ * Runs `written` plus `concurrency: 3` on the record. With `preConcurrency`,
+ * its staleness row is then replaced by the one the pre-exclusion build wrote
+ * for `written`. Runs the step again after `edit` and returns that run's
+ * summary and how many times the action ran in it.
+ */
+const runAgain = ({ written, hash }, { preConcurrency, edit = (step) => step }) => withDb(async ({ db, root }) => {
+  writeFileSync(join(root, 'qualify.md'), PROMPT_BODY);
+  const provider = countingAction();
+  const current = { ...written, concurrency: 3 };
+  await execute({ db, root, step: current, executeAction: provider.executeAction });
+  if (preConcurrency) {
+    const row = db.prepare('SELECT dep_hash FROM staleness WHERE record_id = ? AND step_id = ?').get('memoization-record', written.id);
+    assert.notEqual(row.dep_hash, hash, 'new executions write the stripped hash');
+    db.prepare('UPDATE staleness SET dep_hash = ?, input_hash = ? WHERE record_id = ? AND step_id = ?')
+      .run(hash, hash, 'memoization-record', written.id);
+  }
+  const summary = await execute({ db, root, step: edit(current, root), executeAction: provider.executeAction });
+  return { summary, calls: provider.calls - 1 };
+});
+
+for (const row of preConcurrencyRows) {
+  test(`a ${row.kind} result memoized before concurrency was added to a step with depends_on stays memoized`, async () => {
+    const { summary, calls } = await runAgain(row, { preConcurrency: true });
+    assert.equal(summary.memoization_hits, 1);
+    assert.equal(calls, 0);
+  });
+
+  for (const [key, edit] of row.materialEdits) {
+    for (const preConcurrency of [false, true]) {
+      test(`editing ${key} re-runs a memoized ${row.kind} result written ${preConcurrency ? 'before concurrency was added' : 'by this build'}`, async () => {
+        const { summary, calls } = await runAgain(row, { preConcurrency, edit });
+        assert.equal(summary.memoization_hits, 0);
+        assert.equal(calls, 1);
+      });
+    }
+  }
+}
 
 test('v1 memoization entries never serve results under the v2 fingerprint scheme', async () => {
   let providerCalls = 0;
