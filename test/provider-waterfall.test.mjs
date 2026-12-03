@@ -15,6 +15,8 @@ import {
   resolveToolWaterfall,
   runProviderWaterfall,
 } from '../dist/orchestrator/enrichment/actions/tool-call.js';
+import { CommandTimeoutError } from '../dist/orchestrator/runtime/providers/command-process.js';
+import { providerCallTimedOut } from '../dist/orchestrator/lib/provider-retry.js';
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -213,6 +215,41 @@ test('runProviderWaterfall: all fail → fail closed', async () => {
     /waterfall exhausted.*a:A.*b:B/,
   );
 });
+
+// The enrich runner skips its in-process second attempt only when the error it
+// sees is flagged timed out. Re-running the chain would re-run the call that
+// timed out, so a timeout anywhere in it must flag the exhausted error, even
+// when a later fallback fails for another reason.
+const timeoutChainCases = [
+  { name: 'primary timed out, fallback failed otherwise', fail: { P1: 'timeout', F1: 'http' }, timedOut: true },
+  { name: 'primary failed otherwise, fallback timed out', fail: { P1: 'http', F1: 'timeout' }, timedOut: true },
+  { name: 'no attempt timed out', fail: { P1: 'http', F1: 'http' }, timedOut: false },
+];
+
+for (const { name, fail, timedOut } of timeoutChainCases) {
+  test(`runProviderWaterfall: exhausted error timeout flag — ${name}`, async () => {
+    const calls = [];
+    await assert.rejects(
+      () => runProviderWaterfall({
+        stepId: 'fetch_site',
+        chain: [{ server: 'primary', tools: ['P1'] }, { server: 'fallback', tools: ['F1'] }],
+        tryTool: async (spec) => {
+          const tool = spec.tools[0];
+          calls.push(tool);
+          throw fail[tool] === 'timeout'
+            ? new CommandTimeoutError(`Command provider "${spec.server}" tool "${tool}"`, 300)
+            : new Error('502 Bad Gateway');
+        },
+      }),
+      (error) => {
+        assert.match(error.message, /provider waterfall exhausted/);
+        assert.equal(providerCallTimedOut(error), timedOut);
+        return true;
+      },
+    );
+    assert.deepEqual(calls, ['P1', 'F1'], 'a timed-out primary still advances to its fallback');
+  });
+}
 
 test('executeToolCallAction: injected __tryTool waterfall maps outputs (no invented fields)', async () => {
   delete process.env.AO_PIPELINE_FIXTURE;

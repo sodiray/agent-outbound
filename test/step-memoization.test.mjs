@@ -396,6 +396,99 @@ test('changing only a model or description invalidates an enrich memoization res
   });
 });
 
+// A tool_call enrich step shaped like a live lane's fetch step. executeAction is
+// injected, so no tool runs; the fingerprint sees the step as configured.
+const toolCallStep = (overrides = {}) => ({
+  kind: 'enrich',
+  id: 'fetch_site',
+  action: 'tool_call',
+  tool: { server: 'web', tools: ['FETCH_SITE'], effect: { class: 'data_lookup' } },
+  inputs: ['website'],
+  args_map: { url: 'website' },
+  output_map: { lookup_result: 'value' },
+  outputs: { lookup_result: { type: 'string', description: 'Fetched site value.' } },
+  ...overrides,
+});
+
+const countingAction = () => {
+  const provider = { calls: 0 };
+  provider.executeAction = async () => {
+    provider.calls += 1;
+    return { outputs: { lookup_result: `result:${provider.calls}` }, usage: {} };
+  };
+  return provider;
+};
+
+const without = (object, key) => Object.fromEntries(Object.entries(object).filter(([name]) => name !== key));
+
+/** Runs `before` then `after` on one record and returns how many times the action ran. */
+const callsAcrossEdit = (before, after) => withDb(async ({ db, root }) => {
+  const provider = countingAction();
+  await execute({ db, root, step: before, executeAction: provider.executeAction });
+  await execute({ db, root, step: after, executeAction: provider.executeAction });
+  return provider.calls;
+});
+
+// Scheduling-only keys decide how many calls run at once and in what order, not
+// what a call receives. A tool_call result survives editing them (a re-run
+// re-bills a paid tool for every record already through the step). A model
+// enrich step renders its whole definition into its prompt, so the same edit
+// re-runs it.
+const schedulingEdits = [
+  ['adding concurrency', (step) => step, (step) => ({ ...step, concurrency: 3 })],
+  ['changing concurrency', (step) => ({ ...step, concurrency: 3 }), (step) => ({ ...step, concurrency: 5 })],
+  ['removing concurrency', (step) => ({ ...step, concurrency: 3 }), (step) => without(step, 'concurrency')],
+  ['adding depends_on', (step) => step, (step) => ({ ...step, depends_on: ['find_website'] })],
+  ['adding runs_after', (step) => step, (step) => ({ ...step, runs_after: ['find_website'] })],
+];
+
+for (const [edit, before, after] of schedulingEdits) {
+  test(`${edit} keeps a memoized tool_call result and re-runs a memoized model enrich step`, async () => {
+    assert.equal(await callsAcrossEdit(before(toolCallStep()), after(toolCallStep())), 1, 'tool_call must be a memoization hit');
+    assert.equal(await callsAcrossEdit(before(memoizedStep()), after(memoizedStep())), 2, 'model enrich step must re-run');
+  });
+}
+
+// Every other key is part of what the call is, so editing it re-runs the step.
+// The base carries `concurrency: 3`, as live tool_call steps do, so the
+// exclusion is exercised alongside the material edit.
+const materialToolCallEdits = [
+  ['args_map', { args_map: { site_url: 'website' } }],
+  ['outputs', { outputs: { lookup_result: { type: 'string', description: 'Fetched homepage text.' } } }],
+  ['output_map', { output_map: { lookup_result: 'data.value' } }],
+  ['description', { description: 'Fetch the homepage.' }],
+];
+
+for (const [key, edit] of materialToolCallEdits) {
+  test(`editing ${key} on a memoized tool_call step re-runs it`, async () => {
+    const base = toolCallStep({ concurrency: 3 });
+    assert.equal(await callsAcrossEdit(base, { ...base, ...edit }), 2);
+  });
+}
+
+test('a tool_call result memoized under the full-definition hash (before the exclusion) stays memoized', async () => {
+  // The dep_hash that 322b71f, the last build before scheduling keys were
+  // excluded, wrote for toolCallStep({ concurrency: 3 }) on this record. Live
+  // memo rows carry hashes of this form. If this test goes red, every such row
+  // on a tool_call step with a scheduling key goes stale and re-bills.
+  const FULL_DEFINITION_HASH = '6d1bf2652eb483a6c7a5ee34d59c09ef9b9a5aad3c961dcd163b61c9c0ad5dc3';
+  await withDb(async ({ db, root }) => {
+    const provider = countingAction();
+    const step = toolCallStep({ concurrency: 3 });
+    await execute({ db, root, step, executeAction: provider.executeAction });
+    const written = db.prepare('SELECT dep_hash FROM staleness WHERE record_id = ? AND step_id = ?')
+      .get('memoization-record', step.id);
+    assert.notEqual(written.dep_hash, FULL_DEFINITION_HASH, 'new executions write the stripped hash');
+    db.prepare('UPDATE staleness SET dep_hash = ?, input_hash = ? WHERE record_id = ? AND step_id = ?')
+      .run(FULL_DEFINITION_HASH, FULL_DEFINITION_HASH, 'memoization-record', step.id);
+
+    const second = await execute({ db, root, step, executeAction: provider.executeAction });
+
+    assert.equal(second.memoization_hits, 1);
+    assert.equal(provider.calls, 1);
+  });
+});
+
 test('v1 memoization entries never serve results under the v2 fingerprint scheme', async () => {
   let providerCalls = 0;
   const executeAction = async () => {
@@ -431,7 +524,10 @@ test('memoized enrich steps never cache provider errors', async () => {
 
     assert.equal(first.failed, 1);
     assert.equal(second.failed, 1);
-    assert.ok(providerCalls > callsAfterFirstRun, 'the next run must call the provider again');
+    // An unknown (not timed-out, not non-retryable) error keeps its in-process
+    // second attempt, and the next run calls the provider again.
+    assert.equal(callsAfterFirstRun, 2, 'an unknown error gets one in-process second attempt');
+    assert.equal(providerCalls, 4, 'the next run must call the provider again');
     assert.equal(db.prepare('SELECT 1 FROM staleness WHERE record_id = ? AND step_id = ?')
       .get('memoization-record', step.id), undefined);
   });

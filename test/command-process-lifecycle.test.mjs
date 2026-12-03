@@ -229,16 +229,23 @@ test('pipeline --concurrency bounds live tool processes across concurrent batch 
   assert.deepEqual(await zombiesOfThisProcess(), []);
 });
 
-test('a timed-out tool step is recorded exactly as before: retried once, then failed and errored with the timeout', async (t) => {
+test('a timed-out tool step is launched once per run, failed with the timeout, and retried by the next run', async (t) => {
   const marker = `ao-pipeline-timeout-${randomUUID()}`;
   t.after(() => killMarker(marker));
   const log = join(workDir, `${marker}.log`);
   const { listDir, globalRoot } = fixtureList({ records: 1, mode: 'hang', marker, log });
-  const summary = await withEnv({
+  const runOnce = () => withEnv({
     AO_GLOBAL_ROOT: globalRoot,
     AO_COMMAND_TIMEOUT_MS: '300',
     AO_COMMAND_KILL_GRACE_MS: '200',
   }, () => runPipelineDataflow({ listDir, concurrency: 10 }));
+  const stalenessRow = () => {
+    const db = openListDb({ listDir, readonly: true });
+    const row = db.prepare('SELECT 1 FROM staleness WHERE record_id = ? AND step_id = ?').get('r000', 'slow_fetch');
+    db.close();
+    return row;
+  };
+  const summary = await runOnce();
 
   assert.equal(summary.processed, 0);
   assert.equal(summary.failed, 1);
@@ -249,12 +256,23 @@ test('a timed-out tool step is recorded exactly as before: retried once, then fa
     error: 'tool_call:slow_fetch: provider waterfall exhausted after [fixture:SLOW]: fixture:SLOW: fixture:SLOW: Command provider "fixture" tool "SLOW" timed out after 300ms.',
     errored: true,
   }]);
-  // Today's semantics: an unknown transient failure gets one in-process
-  // retry. The retry spawns only after the first attempt's group is dead.
-  assert.equal(launches(log), 2);
+  // A timed-out call may already have done, and billed, its work, so there is
+  // no in-process second attempt.
+  assert.equal(launches(log), 1);
   const db = openListDb({ listDir, readonly: true });
   assert.equal(db.prepare('SELECT fetched FROM records WHERE _row_id = ?').get('r000').fetched, '');
   db.close();
+  // Not memoized as a permanent failure: the next run must try the record again.
+  assert.equal(stalenessRow(), undefined);
+  assert.deepEqual(await liveWithMarker(marker), []);
+  assert.deepEqual(await zombiesOfThisProcess(), []);
+
+  // A later run, with nothing about the record or step changed, re-executes it,
+  // again exactly once.
+  const later = await runOnce();
+  assert.equal(later.failed, 1);
+  assert.equal(launches(log), 2);
+  assert.equal(stalenessRow(), undefined);
   assert.deepEqual(await liveWithMarker(marker), []);
   assert.deepEqual(await zombiesOfThisProcess(), []);
 });
