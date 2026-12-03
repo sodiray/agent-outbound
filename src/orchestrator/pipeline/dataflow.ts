@@ -26,7 +26,7 @@ import {
   pipelineRunTerminalStatus,
   tickProgress,
 } from '../runtime/progress.js';
-import { findAsset, hasPassedStep, inPlayWhere, insertPipelineEvent, logPipelineEvent, openListDb, overridesByRecordMap, reconcileFieldOverrides, reconcileOverrides, revokeInapplicableDraftsForRecord, syncPrimaryContactProjection } from '../runtime/db.js';
+import { findAsset, hasPassedStep, inPlayWhere, insertPipelineEvent, logPipelineEvent, openListDb, OVERRIDE_GATE, overridesByRecordMap, reconcileFieldOverrides, reconcileOverrides, revokeInapplicableDraftsForRecord, syncPrimaryContactProjection } from '../runtime/db.js';
 import { closeInapplicableManualParksForRecord } from './manual.js';
 import { resolveWorkingDayConfig } from '../lib/working-days.js';
 import {
@@ -1151,7 +1151,7 @@ export const runPipelineDataflow = async ({
         }]),
       ],
     };
-    const rows = dryRun
+    const selectedForRun = dryRun
       ? selectedRowsWithLimit
       : selectedRowsWithLimit.map((record) => {
         const recordId = getRecordRowId(record);
@@ -1163,12 +1163,32 @@ export const runPipelineDataflow = async ({
     if (!dryRun) {
       reconcileOverrides({
         db,
-        recordIds: rows.map((r) => getRecordRowId(r)).filter(Boolean),
+        recordIds: selectedForRun.map((r) => getRecordRowId(r)).filter(Boolean),
       });
       reconcileFieldOverrides({
         db,
-        recordIds: rows.map((r) => getRecordRowId(r)).filter(Boolean),
+        recordIds: selectedForRun.map((r) => getRecordRowId(r)).filter(Boolean),
       });
+    }
+    // Rows were selected before reconcile. A human drop that reconcile just
+    // applied takes the record out of this run, the same as if it had been
+    // applied before selection.
+    const rows = dryRun
+      ? selectedForRun
+      : selectedForRun.filter((record) => {
+        const current = refreshRecord({ db, record });
+        return !(
+          String(current.disqualified_at || '').trim() !== ''
+          && String(current.disqualified_gate || '') === OVERRIDE_GATE
+        );
+      });
+    if (rows.length < selectedForRun.length) {
+      selection.excluded.push({
+        selector: 'override_drop',
+        reason: 'dropped_by_human_override',
+        count: selectedForRun.length - rows.length,
+      });
+      selection.selected = rows.length;
     }
     if (dryRun) {
       return {

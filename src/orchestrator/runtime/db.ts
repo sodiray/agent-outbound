@@ -2511,15 +2511,41 @@ export const insertOverride = ({ db, recordId, kind, stepId = '', reason, create
   return { id, record_id: String(recordId), kind: String(kind), step_id: String(stepId || ''), reason: String(reason || ''), created_at: now };
 };
 
+// Newest first. created_at has millisecond resolution, so rowid (insertion
+// order) breaks ties: two decisions written in the same millisecond still have
+// a definite "most recent".
 export const listOverridesForRecord = ({ db, recordId, includeCleared = false }) => {
   const sql = includeCleared
-    ? 'SELECT * FROM overrides WHERE record_id = ? ORDER BY created_at DESC'
-    : "SELECT * FROM overrides WHERE record_id = ? AND (cleared_at IS NULL OR cleared_at = '') ORDER BY created_at DESC";
+    ? 'SELECT * FROM overrides WHERE record_id = ? ORDER BY created_at DESC, rowid DESC'
+    : "SELECT * FROM overrides WHERE record_id = ? AND (cleared_at IS NULL OR cleared_at = '') ORDER BY created_at DESC, rowid DESC";
   return db.prepare(sql).all(String(recordId));
 };
 
 export const listActiveOverrides = ({ db }) =>
-  db.prepare("SELECT * FROM overrides WHERE cleared_at IS NULL OR cleared_at = '' ORDER BY created_at DESC").all();
+  db.prepare("SELECT * FROM overrides WHERE cleared_at IS NULL OR cleared_at = '' ORDER BY created_at DESC, rowid DESC").all();
+
+// The most recent human decision for a record wins. Given one record's active
+// overrides newest first, return the ones still in force:
+// - the newest decision is a drop: that drop, and no keeps. Every keep is older
+//   than it, so the drop supersedes them for as long as it stands.
+// - otherwise: every active keep, and no drop. A keep newer than the newest
+//   drop supersedes it; earlier step approvals stand again with it.
+export const overridesInForce = (activeNewestFirst: any[]) => {
+  const newest = activeNewestFirst.find((row) => ['drop', 'keep'].includes(String(row?.kind)));
+  if (!newest) return { drop: null, keeps: [] as any[] };
+  if (String(newest.kind) === 'drop') return { drop: newest, keeps: [] as any[] };
+  return { drop: null, keeps: activeNewestFirst.filter((row) => String(row?.kind) === 'keep') };
+};
+
+// Group newest-first override rows by record, preserving their order.
+const groupOverridesByRecord = (rows: any[]) => {
+  const byRecord = new Map<string, any[]>();
+  rows.forEach((row) => {
+    const recordId = String(row.record_id || '').trim();
+    byRecord.set(recordId, [...(byRecord.get(recordId) || []), row]);
+  });
+  return byRecord;
+};
 
 export const clearOverrides = ({ db, recordId, stepId = null, kind = null, createdBy = null, clearedBy = '' }) => {
   enforceCanaryRecordMutation(db, recordId);
@@ -2536,19 +2562,20 @@ export const clearOverrides = ({ db, recordId, stepId = null, kind = null, creat
 };
 
 // Build per-record keep directives for the dataflow scheduler.
+// Only keeps still in force count: a keep superseded by a newer drop is not a
+// directive to pass this record through anything.
 export const overridesByRecordMap = ({ db }) => {
-  const rows = listActiveOverrides({ db });
-  return rows.reduce((map, row) => {
-    if (String(row.kind) !== 'keep') return map;
-    const recordId = String(row.record_id);
-    const existing = map.get(recordId) || { keepAll: false, keepSteps: new Set() };
-    const stepId = String(row.step_id || '').trim();
-    const next = stepId
-      ? { keepAll: existing.keepAll, keepSteps: new Set([...existing.keepSteps, stepId]) }
-      : { keepAll: true, keepSteps: existing.keepSteps };
-    map.set(recordId, next);
-    return map;
-  }, new Map());
+  const directives = new Map<string, { keepAll: boolean; keepSteps: Set<string> }>();
+  groupOverridesByRecord(listActiveOverrides({ db })).forEach((rows, recordId) => {
+    const { keeps } = overridesInForce(rows);
+    if (keeps.length === 0) return;
+    const stepIds = keeps.map((row) => String(row.step_id || '').trim());
+    directives.set(recordId, {
+      keepAll: stepIds.includes(''),
+      keepSteps: new Set(stepIds.filter(Boolean)),
+    });
+  });
+  return directives;
 };
 
 // Reconcile record state to honor every active override. Idempotent; safe to run
@@ -2570,32 +2597,34 @@ export const reconcileOverrides = ({
   const allow = Array.isArray(recordIds) && recordIds.length > 0
     ? new Set(recordIds.map((id) => String(id || '').trim()).filter(Boolean))
     : null;
-  const rows = listActiveOverrides({ db });
+  const byRecord = groupOverridesByRecord(listActiveOverrides({ db }));
   const now = nowIso();
   const summary = { drops_applied: 0, keeps_restored: 0, skipped_out_of_scope: 0 };
-  rows.forEach((row) => {
-    const rid = String(row.record_id || '').trim();
+  // Resolve each record as a whole. Walking override rows one at a time let
+  // whichever row came last win, which was the oldest one.
+  byRecord.forEach((rows, rid) => {
     if (allow && !allow.has(rid)) {
-      summary.skipped_out_of_scope += 1;
+      summary.skipped_out_of_scope += rows.length;
       return;
     }
     // Canary gate for direct UPDATE paths that bypass upsertRecord.
     try {
       enforceCanaryRecordMutation(db, rid);
     } catch {
-      summary.skipped_out_of_scope += 1;
+      summary.skipped_out_of_scope += rows.length;
       return;
     }
     const record = getRecordById({ db, id: rid });
     if (!record) return;
-    if (String(row.kind) === 'drop') {
+    const { drop, keeps } = overridesInForce(rows);
+    if (drop) {
       const alreadyDropped = String(record.disqualified_at || '').trim() !== '';
       if (alreadyDropped && String(record.disqualified_gate || '') === OVERRIDE_GATE) return;
       const droppedRecord = {
         ...record,
         disqualified_at: now,
         disqualified_gate: OVERRIDE_GATE,
-        disqualify_reason: `override: ${String(row.reason || '')}`,
+        disqualify_reason: `override: ${String(drop.reason || '')}`,
       };
       db.prepare(`
         UPDATE records SET disqualified_at = ?, disqualified_gate = ?, disqualify_reason = ?,
@@ -2612,20 +2641,22 @@ export const reconcileOverrides = ({
       summary.drops_applied += 1;
       return;
     }
-    if (String(row.kind) === 'keep') {
-      const disqualifiedBy = String(record.disqualified_gate || '');
+    const isDisqualified = String(record.disqualified_at || '').trim() !== '';
+    if (!isDisqualified) return;
+    // With no drop in force, an __override__ disqualification belongs to a drop
+    // that was superseded or cleared, so any keep in force lifts it.
+    const disqualifiedBy = String(record.disqualified_gate || '');
+    const covered = keeps.some((row) => {
       const stepId = String(row.step_id || '').trim();
-      const coversGate = stepId === '' || disqualifiedBy === stepId || disqualifiedBy === OVERRIDE_GATE;
-      const isDisqualified = String(record.disqualified_at || '').trim() !== '';
-      if (isDisqualified && coversGate) {
-        db.prepare(`
-          UPDATE records SET disqualified_at = '', disqualified_gate = '', disqualify_reason = '',
-            needs_review = 0, review_reason = '', review_flagged_at = '', updated_at = ?
-          WHERE _row_id = ?
-        `).run(now, String(record._row_id));
-        summary.keeps_restored += 1;
-      }
-    }
+      return stepId === '' || disqualifiedBy === stepId || disqualifiedBy === OVERRIDE_GATE;
+    });
+    if (!covered) return;
+    db.prepare(`
+      UPDATE records SET disqualified_at = '', disqualified_gate = '', disqualify_reason = '',
+        needs_review = 0, review_reason = '', review_flagged_at = '', updated_at = ?
+      WHERE _row_id = ?
+    `).run(now, String(record._row_id));
+    summary.keeps_restored += 1;
   });
   return summary;
 };
