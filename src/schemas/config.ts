@@ -1110,11 +1110,16 @@ const PipelineEnrichmentStepSchema = z.object({
   concurrency: z.coerce.number().int().min(1).max(200).default(10),
   cache: z.string().default(''),
   // Result memoization is enabled by default; false opts out for deliberate
-  // re-derivation. The engine fingerprints the resolved step definition.
+  // re-derivation. The memo fingerprint covers the resolved step definition, so
+  // editing any key, description included, re-runs records already through the
+  // step. One exception: on `action: tool_call`, the scheduling-only keys
+  // concurrency, depends_on and runs_after are left out, so editing them does
+  // not (enrichment/runner.ts, memoizationStepDefinition).
   memoize: StepMemoizationSchema.optional(),
-  // Explicit staleness override: bump this string to force a recompute; otherwise
-  // the staleness hash is derived from the step's material fields only, so cosmetic
-  // edits (description, concurrency, etc.) never re-run already-enriched records.
+  // Bump this string to force a recompute. On a memoized step it is part of the
+  // definition like any other key. With `memoize: false` the staleness hash
+  // covers only the step's material fields (or this key alone, when set), so
+  // there cosmetic edits (description, concurrency, etc.) never re-run records.
   cache_key: z.string().default(''),
   action: z.string().default(''),
   provider: z.string().default(''),
