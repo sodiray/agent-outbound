@@ -324,6 +324,24 @@ Push qualified prospects and contacts to your external CRM. Only syncs records w
 npx agent-outbound crm sync <list> [--limit N]
 ```
 
+### Operator-owned fields
+
+Set a record field by hand. The value is written immediately and kept as an active field override, so enrichment and scoring reruns do not overwrite it.
+
+```bash
+# Set one field on one record (ref is a row id or a business name)
+npx agent-outbound lead set <list> ROW_ID --field contact_first_name --value "Teresa" [--reason TEXT] [--by NAME]
+
+# Set many fields in one call (one DB open, one transaction)
+npx agent-outbound lead set <list> --file fields.jsonl [--by NAME]
+
+# Release a field back to the pipeline, and inspect overrides
+npx agent-outbound lead unset <list> ROW_ID [--field NAME]
+npx agent-outbound lead overrides <list> ROW_ID
+```
+
+`lead set --file` reads JSONL, one `{"ref": "ROW_ID", "field": "website", "value": "https://example.com", "reason": "verified by phone"}` per line (an optional `by` overrides `--by`). Each row has the single-row semantics: the previous override for that field is kept as history, and the new one is stamped onto the record. Every row is validated first (ref resolves, the field exists and is not pipeline-owned); one invalid row rejects the batch. The file is desired state: when several rows set the same record field, the last one wins and the earlier ones are reported `superseded_in_batch`. A row whose active override already has the same value, reason and author is `unchanged`, so re-running a file is a no-op.
+
 ### Duplicate management
 
 The deduplication system flags potential duplicates during sourcing. You can review and resolve them manually.
@@ -347,10 +365,15 @@ Built-in suppression and data deletion for regulatory compliance.
 # Suppress a contact globally (prevents all future outreach)
 npx agent-outbound suppress <list> --value "jane@example.com" [--type email|phone|domain] [--reason TEXT]
 
+# Suppress many identifiers in one call (one DB open, one transaction)
+npx agent-outbound suppress <list> --file suppress.jsonl
+
 # Right-to-be-forgotten: scrub PII, suppress all channels, log compliance event
 npx agent-outbound forget <list> --email "jane@example.com"
 npx agent-outbound forget <list> --phone "208-555-1234"
 ```
+
+`suppress --file` reads JSONL, one `{"type": "email", "value": "jane@example.com", "reason": "asked_not_to_contact"}` per line (`type` defaults to `email`, `reason` to `manual_suppress`). Each row does what a single `suppress` does: a list registry row, the mirrored global registry row, a `suppress` compliance-log row, and revocation of queued drafts to that recipient. Every row is validated before anything is written; one invalid row rejects the batch. An identifier already in the registry is reported `already_suppressed` and not written again, so re-running a file is a no-op. The result lists a per-row outcome.
 
 `forget` clears contact name, title, email, and phone from the record; sets all do-not-contact flags; adds global suppression entries; and writes an immutable compliance audit log.
 

@@ -15,7 +15,6 @@ import {
   logComplianceEvent,
   openGlobalSuppressionDb,
   openListDb,
-  revokeQueuedDraftsForSuppression,
   upsertRecord,
 } from '../orchestrator/runtime/db.js';
 import {
@@ -27,6 +26,7 @@ import {
   deepMergeConfig,
 } from '../orchestrator/lib/config.js';
 import { readToolCatalog, resolveConfigToolCatalog } from '../orchestrator/lib/tool-catalog.js';
+import { applyGlobalSuppression, applyListSuppression, buildSuppressionEntry, suppressBulkCommand } from './suppression.js';
 import { cleanupRemovedStep } from '../orchestrator/lib/step-cleanup.js';
 import { validateColumnName, validateWhereSql } from '../orchestrator/lib/sql-safety.js';
 import { recordCostEvent } from '../orchestrator/lib/costs.js';
@@ -2084,30 +2084,15 @@ export const reconcileCommand = ({ list, staleMinutes = 30 }) => {
   }
 };
 
-export const suppressCommand = ({ list, value, valueType = 'email', reason = 'manual_suppress', source = 'operator' }) => {
+export const suppressCommand = ({ list, value, valueType = 'email', reason = 'manual_suppress', source = 'operator', file = '' }) => {
+  if (String(file || '').trim()) return suppressBulkCommand({ list, file, source });
   const listDir = resolveListDir(list);
   const db = openListDb({ listDir, readonly: false });
   const globalDb = openGlobalSuppressionDb({ readonly: false });
   try {
-    const entry = {
-      id: randomUUID(),
-      value: String(value || '').trim().toLowerCase(),
-      value_type: String(valueType || 'email').trim().toLowerCase(),
-      scope: 'global',
-      reason: String(reason || 'manual_suppress'),
-      source: String(source || 'operator'),
-      record_id: '',
-      created_at: new Date().toISOString(),
-    };
-
-    addSuppression({ db, entry });
-    addSuppression({ db: globalDb, entry });
-    revokeQueuedDraftsForSuppression({
-      db,
-      value: entry.value,
-      valueType: entry.value_type,
-      reason: entry.reason,
-    });
+    const entry = buildSuppressionEntry({ value, valueType, reason, source });
+    applyListSuppression({ db, entry });
+    applyGlobalSuppression({ globalDb, entry });
     return { status: 'suppressed', ...entry };
   } finally {
     db.close();

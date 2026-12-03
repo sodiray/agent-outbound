@@ -1367,12 +1367,18 @@ const run = async () => {
     }
     if (sub === 'set') {
       const list = String(argv.shift() || '');
+      // Bulk form: `lead set <list> --file rows.jsonl` has no positional ref.
+      const file = consumeFlag(argv, '--file', '');
+      const createdBy = consumeFlag(argv, '--by', '');
+      setResponseContext({ command: 'lead set', list });
+      if (file) {
+        out()(leadSetCommand({ list, ref: '', field: '', value: '', createdBy, file }));
+        return;
+      }
       const ref = String(argv.shift() || '');
       const field = consumeFlag(argv, '--field', '');
       const value = consumeFlag(argv, '--value', '');
       const reason = consumeFlag(argv, '--reason', '');
-      const createdBy = consumeFlag(argv, '--by', '');
-      setResponseContext({ command: 'lead set', list });
       out()(leadSetCommand({ list, ref, field, value, reason, createdBy }));
       return;
     }
@@ -2557,6 +2563,17 @@ const run = async () => {
 
   if (command === 'suppress') {
     const list = String(argv.shift() || '');
+    const file = consumeFlag(argv, '--file', '');
+    if (file) {
+      // Bulk form: per-row type/value/reason come from the file.
+      const delegated = await callServeAction('suppress', { list, file }, list);
+      if (delegated) {
+        out()(delegated);
+        return;
+      }
+      out()(suppressCommand({ list, value: '', file }));
+      return;
+    }
     const value = consumeFlag(argv, '--value', '');
     const valueType = consumeFlag(argv, '--type', 'email');
     const reason = consumeFlag(argv, '--reason', 'manual_suppress');
