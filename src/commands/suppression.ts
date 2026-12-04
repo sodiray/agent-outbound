@@ -320,6 +320,87 @@ export const suppressBulkCommand = ({ list, file, source = DEFAULT_SOURCE }: { l
   }
 };
 
+/**
+ * Durable record of global mirrors an `unsuppress` still has to delete, kept in
+ * the list DB and written in the same transaction as the list-row delete. Each
+ * row is drained (global delete by entry_id, then the outbox row) by every
+ * later `unsuppress` on the list. Created on first use.
+ */
+const ensureGlobalRemovalOutbox = (db: any) => {
+  db.exec(`CREATE TABLE IF NOT EXISTS suppression_global_removals (
+    entry_id TEXT PRIMARY KEY,
+    identifier_value TEXT NOT NULL DEFAULT '',
+    identifier_type TEXT NOT NULL DEFAULT '',
+    requested_at TEXT NOT NULL DEFAULT ''
+  )`);
+};
+
+const pendingGlobalRemovals = (db: any): Array<Record<string, string>> => {
+  try {
+    return db.prepare('SELECT entry_id, identifier_value, identifier_type, requested_at FROM suppression_global_removals ORDER BY requested_at, entry_id').all();
+  } catch {
+    return []; // outbox not created yet
+  }
+};
+
+const pendingView = (db: any) => {
+  const pending = pendingGlobalRemovals(db);
+  return pending.length > 0 ? {
+    pending_global_removals: pending.length,
+    pending_global_removal_rows: pending,
+    pending_note: 'These list rows are already removed; their global mirrors are still in place (so the identifiers are still suppressed in every list) until an unsuppress run completes them.',
+  } : {};
+};
+
+/**
+ * Delete queued global mirrors by entry_id, then clear their outbox rows and
+ * audit each completion. A global failure leaves both the global rows and the
+ * outbox rows in place: the identifiers stay suppressed everywhere and the
+ * next run retries. Deleting by entry_id never touches another list's rows.
+ */
+const drainGlobalRemovals = ({ db, selector }: { db: any; selector: Record<string, string> }) => {
+  const pending = pendingGlobalRemovals(db);
+  if (pending.length === 0) return { completed: [] as Array<{ entry_id: string; identifier: string; identifier_type: string; removed: boolean }> };
+  const globalDb = openGlobalSuppressionDb({ readonly: false });
+  let completed: Array<{ entry_id: string; identifier: string; identifier_type: string; removed: boolean }>;
+  try {
+    const deleteGlobal = globalDb.prepare('DELETE FROM suppression WHERE entry_id = ?');
+    completed = globalDb.transaction(() => pending.map((item) => ({
+      entry_id: String(item.entry_id),
+      identifier: String(item.identifier_value || ''),
+      identifier_type: String(item.identifier_type || ''),
+      removed: Number(deleteGlobal.run(item.entry_id)?.changes || 0) > 0,
+    })))();
+  } catch (error) {
+    throw new AgentOutboundError({
+      code: 'INTERNAL_ERROR',
+      message: `The list rows are removed, but deleting ${pending.length} global mirror row(s) failed, so those identifiers are still suppressed in every list: ${String((error as Error)?.message || error)}`,
+      hint: 'Re-run unsuppress on this list (any selector, e.g. the same command) to finish; the removals are queued durably. `unsuppress --dry-run` lists them.',
+      retryable: true,
+      fields: { selector, pending_global_removals: pending.length, pending_global_removal_rows: pending },
+    });
+  } finally {
+    globalDb.close();
+  }
+  const at = new Date().toISOString();
+  const clear = db.prepare('DELETE FROM suppression_global_removals WHERE entry_id = ?');
+  db.transaction(() => {
+    for (const item of completed) {
+      clear.run(item.entry_id);
+      insertComplianceLog({
+        db,
+        entry: {
+          action: 'unsuppress_global_mirror_removed',
+          reason: item.removed ? 'removed' : 'already_absent',
+          payload: { entry_id: item.entry_id, identifier: item.identifier, identifier_type: item.identifier_type },
+          occurred_at: at,
+        },
+      });
+    }
+  })();
+  return { completed };
+};
+
 const GLOB_HINT = 'a glob (`*` matches any run of characters, `?` one character); a plain string is an exact match';
 
 /**
@@ -327,8 +408,9 @@ const GLOB_HINT = 'a glob (`*` matches any run of characters, `?` one character)
  * Removes matching rows from this list's suppression registry, plus the global
  * registry row each one was mirrored to (same entry_id) — never global rows
  * another list wrote. Each removal writes an `unsuppress` compliance_log row.
- * The global mirror is deleted before the list row (see the comment inline), so
- * a failure part-way is finished by re-running the same command.
+ * The list row goes first and the global mirror second, through a durable
+ * outbox (see the comment inline): any failure leaves the identifier suppressed
+ * in every list it was, and a re-run finishes the removal.
  *
  * Only rows the operator wrote (`source = operator`: `suppress`, `suppress
  * --file`) are removable by default. Rows written by the engine itself —
@@ -415,44 +497,34 @@ export const unsuppressCommand = ({
         protected: protectedRows.length,
         rows: removable.map(view),
         protected_rows: protectedRows.map(view),
+        ...pendingView(db),
         ...(protectedNote ? { note: protectedNote } : {}),
       };
     }
 
-    // Global mirror first, then the list row: the list row is the source of
-    // truth, so if either half fails the list row survives, still suppresses
-    // this list, and a re-run finds it and finishes. (Deleting the list row
-    // first could orphan its global mirror where no later unsuppress can see it.)
-    const globalRemoved = new Set<string>();
-    // An identifier can stay suppressed after its row is removed: another row in
-    // this list, another list's global row, or a domain entry still covers it.
-    const stillSuppressed = new Set<string>();
+    // List row first, global mirror second. The global registry is what every
+    // other list checks, so it must never be cleared while this list's removal
+    // is undecided: if the list delete fails nothing changes; if the global
+    // delete fails the global row stays and the address is still suppressed
+    // everywhere. The list delete records each mirror to remove in a durable
+    // outbox in the same transaction, and every unsuppress drains the outbox,
+    // so a re-run finds those mirrors by entry_id although their list rows are
+    // gone. A concurrent `suppress` reconcile cannot re-mirror a row that is
+    // already gone from the list.
+    const removedAt = new Date().toISOString();
+    const auditReason = String(reason || DEFAULT_UNSUPPRESS_REASON);
     if (removable.length > 0) {
-      const globalDb = openGlobalSuppressionDb({ readonly: false });
+      const deleteRow = db.prepare('DELETE FROM suppression WHERE entry_id = ?');
       try {
-        const deleteGlobal = globalDb.prepare('DELETE FROM suppression WHERE entry_id = ?');
-        try {
-          globalDb.transaction(() => {
-            for (const row of removable) {
-              if (Number(deleteGlobal.run(row.entry_id)?.changes || 0) > 0) globalRemoved.add(String(row.entry_id));
-            }
-          })();
-        } catch (error) {
-          throw new AgentOutboundError({
-            code: 'INTERNAL_ERROR',
-            message: `Removing the global mirror rows failed; nothing was removed: ${String((error as Error)?.message || error)}`,
-            hint: 'Re-run the same unsuppress command.',
-            retryable: true,
-            fields: { selector, matched: matched.length },
-          });
-        }
-
-        const removedAt = new Date().toISOString();
-        const auditReason = String(reason || DEFAULT_UNSUPPRESS_REASON);
-        const deleteRow = db.prepare('DELETE FROM suppression WHERE entry_id = ?');
-        const removeListRows = db.transaction(() => {
+        db.transaction(() => {
+          ensureGlobalRemovalOutbox(db);
+          const queue = db.prepare(`
+            INSERT OR REPLACE INTO suppression_global_removals (entry_id, identifier_value, identifier_type, requested_at)
+            VALUES (?, ?, ?, ?)
+          `);
           for (const row of removable) {
             deleteRow.run(row.entry_id);
+            queue.run(String(row.entry_id), String(row.identifier_value || row.value || ''), String(row.identifier_type || row.value_type || ''), removedAt);
             insertComplianceLog({
               db,
               entry: {
@@ -467,38 +539,34 @@ export const unsuppressCommand = ({
                   suppressed_source: String(row.source || ''),
                   suppressed_at: String(row.created_at || ''),
                   scope: String(row.scope || ''),
-                  global_removed: globalRemoved.has(String(row.entry_id)),
+                  global_mirror: 'queued_for_removal',
                   selector,
                 },
                 occurred_at: removedAt,
               },
             });
           }
+        })();
+      } catch (error) {
+        throw new AgentOutboundError({
+          code: 'INTERNAL_ERROR',
+          message: `Removing the list rows failed; nothing was removed from either registry: ${String((error as Error)?.message || error)}`,
+          hint: 'Every matched identifier is still suppressed. Re-run the same unsuppress command.',
+          retryable: true,
+          fields: { selector, matched: matched.length },
         });
-        try {
-          removeListRows();
-        } catch (error) {
-          throw new AgentOutboundError({
-            code: 'INTERNAL_ERROR',
-            message: `Removed ${globalRemoved.size} global mirror row(s), but removing the list rows failed: ${String((error as Error)?.message || error)}`,
-            hint: 'The list rows are intact and still suppress this list. Re-run the same unsuppress command to finish; a `suppress` run before that restores their global mirrors.',
-            retryable: true,
-            fields: { selector, matched: matched.length, global_removed: globalRemoved.size },
-          });
-        }
+      }
+    }
 
-        // A concurrent `suppress` reconcile between the two deletes would have
-        // re-mirrored the then-present list rows; sweep their ids once more now
-        // that the list rows are gone (idempotent: usually deletes nothing).
-        try {
-          for (const row of removable) {
-            if (Number(deleteGlobal.run(row.entry_id)?.changes || 0) > 0) globalRemoved.add(String(row.entry_id));
-          }
-        } catch {
-          // Best effort: the list rows are gone, so a leftover mirror is only
-          // reachable by entry_id; it is reported via still_suppressed below.
-        }
+    // Drain the outbox: this run's rows plus any an earlier run left queued.
+    const drain = drainGlobalRemovals({ db, selector });
 
+    // An identifier can stay suppressed after its row is removed: another row in
+    // this list, another list's global row, or a domain entry still covers it.
+    const stillSuppressed = new Set<string>();
+    if (removable.length > 0) {
+      const globalDb = openGlobalSuppressionDb({ readonly: false });
+      try {
         for (const row of removable) {
           const identifier = { value: String(row.identifier_value || row.value || ''), valueType: String(row.identifier_type || row.value_type || '') };
           if (hasSuppression({ db, ...identifier }) || hasSuppression({ db: globalDb, ...identifier })) {
@@ -509,13 +577,20 @@ export const unsuppressCommand = ({
         globalDb.close();
       }
     }
+    const globalRemoved = new Set(drain.completed.filter((item) => item.removed).map((item) => item.entry_id));
+    const removedThisRun = new Set(removable.map((row) => String(row.entry_id)));
+    const pendingCompleted = drain.completed.filter((item) => !removedThisRun.has(item.entry_id));
 
     return {
-      status: removable.length > 0 ? 'unsuppressed' : 'noop',
+      status: removable.length > 0 ? 'unsuppressed' : pendingCompleted.length > 0 ? 'completed_pending' : 'noop',
       selector,
       matched: matched.length,
       removed: removable.length,
-      global_removed: globalRemoved.size,
+      global_removed: removable.filter((row) => globalRemoved.has(String(row.entry_id))).length,
+      ...(pendingCompleted.length > 0 ? {
+        pending_completed: pendingCompleted.length,
+        pending_completed_rows: pendingCompleted,
+      } : {}),
       still_suppressed: stillSuppressed.size,
       protected: protectedRows.length,
       rows: removable.map((row) => ({
