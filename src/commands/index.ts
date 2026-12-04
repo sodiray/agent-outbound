@@ -2091,9 +2091,15 @@ export const suppressCommand = ({ list, value, valueType = 'email', reason = 'ma
   const db = openListDb({ listDir, readonly: false });
   const globalDb = openGlobalSuppressionDb({ readonly: false });
   try {
-    const entry = buildSuppressionEntry({ value, valueType, reason, source });
-    const { mirrors_repaired: mirrorsRepaired } = applySuppression({ db, globalDb, entry });
-    return { status: 'suppressed', ...entry, ...(mirrorsRepaired > 0 ? { mirrors_repaired: mirrorsRepaired } : {}) };
+    const applied = applySuppression({ db, globalDb, entry: buildSuppressionEntry({ value, valueType, reason, source }) });
+    // `status` describes the end state (the identifier is suppressed); a reused
+    // row is flagged, and its stored fields (id, reason, ...) are echoed.
+    return {
+      status: 'suppressed',
+      ...applied.entry,
+      ...(applied.written ? {} : { already_suppressed: true }),
+      ...(applied.mirrors_repaired > 0 ? { mirrors_repaired: applied.mirrors_repaired } : {}),
+    };
   } finally {
     db.close();
     globalDb.close();

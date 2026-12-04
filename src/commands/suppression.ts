@@ -187,14 +187,31 @@ export const syncGlobalSuppressionMirrors = ({ db, globalDb, rows }: { db: any; 
   return outcome;
 };
 
-/** One suppression end to end: list half, then its global mirror (plus repairs). */
+const entryViewFromRow = (row: SuppressionRow): SuppressionEntry => ({
+  id: String(row.entry_id),
+  value: String(row.identifier_value || row.value || ''),
+  value_type: String(row.identifier_type || row.value_type || ''),
+  scope: String(row.scope || ''),
+  reason: String(row.reason || ''),
+  source: String(row.source || ''),
+  record_id: String(row.row_id || ''),
+  created_at: String(row.created_at || ''),
+});
+
+/**
+ * One suppression end to end: list half, then its global mirror (plus repairs).
+ * Like bulk mode, an identifier already in the list registry (any reason) is
+ * not written again: its stored row is reused and mirrored by its own entry_id.
+ * That is what makes re-running after a failed global write a repair rather
+ * than a second suppression with a new id.
+ */
 export const applySuppression = ({ db, globalDb, entry }: { db: any; globalDb: any; entry: SuppressionEntry }) => {
-  applyListSuppression({ db, entry });
+  const applied = db.transaction(() => applyListSuppression({ db, entry, skipExisting: true }))();
   try {
-    const { repaired } = syncGlobalSuppressionMirrors({ db, globalDb, rows: [rowFromEntry(entry)] });
-    return { mirrors_repaired: repaired.length };
+    const { repaired } = syncGlobalSuppressionMirrors({ db, globalDb, rows: [applied.row] });
+    return { entry: entryViewFromRow(applied.row), written: applied.written, mirrors_repaired: repaired.length };
   } catch (error) {
-    throw globalMirrorFailure(error, { entry_id: entry.id, list_written: true });
+    throw globalMirrorFailure(error, { entry_id: String(applied.row.entry_id), list_written: true });
   }
 };
 
