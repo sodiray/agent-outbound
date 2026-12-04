@@ -26,7 +26,7 @@ import {
   deepMergeConfig,
 } from '../orchestrator/lib/config.js';
 import { readToolCatalog, resolveConfigToolCatalog } from '../orchestrator/lib/tool-catalog.js';
-import { applyGlobalSuppression, applyListSuppression, buildSuppressionEntry, suppressBulkCommand } from './suppression.js';
+import { applySuppression, buildSuppressionEntry, suppressBulkCommand } from './suppression.js';
 import { cleanupRemovedStep } from '../orchestrator/lib/step-cleanup.js';
 import { validateColumnName, validateWhereSql } from '../orchestrator/lib/sql-safety.js';
 import { recordCostEvent } from '../orchestrator/lib/costs.js';
@@ -2092,9 +2092,8 @@ export const suppressCommand = ({ list, value, valueType = 'email', reason = 'ma
   const globalDb = openGlobalSuppressionDb({ readonly: false });
   try {
     const entry = buildSuppressionEntry({ value, valueType, reason, source });
-    applyListSuppression({ db, entry });
-    applyGlobalSuppression({ globalDb, entry });
-    return { status: 'suppressed', ...entry };
+    const { mirrors_repaired: mirrorsRepaired } = applySuppression({ db, globalDb, entry });
+    return { status: 'suppressed', ...entry, ...(mirrorsRepaired > 0 ? { mirrors_repaired: mirrorsRepaired } : {}) };
   } finally {
     db.close();
     globalDb.close();
