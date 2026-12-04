@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { appendFileSync, copyFileSync, existsSync, mkdtempSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1607,20 +1608,38 @@ const openSchemaPassIsCurrent = (db: any): boolean => {
 /**
  * Serializing the pass across processes. Concurrent first opens (several CLI
  * calls or workers starting on a DB that is unstamped, or whose schema just
- * changed) must not each run the whole pass. One BEGIN IMMEDIATE around the
- * whole pass would serialize it, but it would hold the write lock for the
- * pass's full duration (seconds on a large list: longer than busy_timeout), so
- * every concurrent pipeline write would fail with SQLITE_BUSY. Instead a lease
- * row is claimed and released in short IMMEDIATE transactions that also recheck
- * the stamp, and the pass keeps its own short per-step locks. Waiters poll
- * until the stamp is current or the lease is free. A lease whose holder died
- * (same host, pid gone) or that outlived OPEN_SCHEMA_PASS_LEASE_MS is taken
- * over; the pass is idempotent, so a takeover from a slow live holder only
- * costs a redundant pass. The lease table is created on demand, outside
- * SCHEMA_SQL, so adding it did not change the pass fingerprint.
+ * changed) must not each run the whole pass: concurrent DROP VIEW / CREATE VIEW
+ * fail outright. One BEGIN IMMEDIATE around the whole pass would serialize it,
+ * but it would hold the write lock for the pass's full duration (seconds on a
+ * large list: longer than busy_timeout), so concurrent pipeline writes would
+ * fail with SQLITE_BUSY. Instead a lease row is claimed and released in short
+ * IMMEDIATE transactions that also recheck the stamp; the pass keeps its own
+ * short per-step locks.
+ *
+ * The lease is a fence, not just a hint: its holder token is checked — and the
+ * lease renewed — in an IMMEDIATE transaction before every step and again in
+ * the transaction that writes the stamp. A holder that lost the lease (it was
+ * suspended or slow past expiry and another process took over) stops before
+ * its next step, never stamps, and waits for the new holder like any waiter.
+ * At most the one step in flight at the takeover overlaps.
+ *
+ * Waiters poll without the write lock until the stamp is current or the lease
+ * is stale: expired, or held on this host by a pid that is gone or now belongs
+ * to a different process (pid reuse: the recorded process start time differs).
+ * The lease table is created on demand, outside SCHEMA_SQL, so it does not
+ * change the pass fingerprint. AO_SCHEMA_PASS_TRACE=1 logs lease events to
+ * stderr as JSON lines.
  */
 const OPEN_SCHEMA_PASS_LEASE_MS = 5 * 60 * 1000;
 const OPEN_SCHEMA_PASS_POLL_MS = 100;
+const OPEN_SCHEMA_PASS_RENEW_BUSY_ATTEMPTS = 6;
+
+class SchemaPassLeaseLost extends Error {}
+
+const traceSchemaPass = (event: string, fields: Record<string, unknown> = {}) => {
+  if (String(process.env.AO_SCHEMA_PASS_TRACE || '').trim() !== '1') return;
+  process.stderr.write(`${JSON.stringify({ schema_pass: event, pid: process.pid, at: Date.now(), ...fields })}\n`);
+};
 
 const sleepSync = (ms: number) => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -1630,26 +1649,58 @@ const isBusyError = (error: unknown) => /SQLITE_BUSY|database is locked/i.test(
   `${(error as { code?: string })?.code || ''} ${String((error as Error)?.message || error)}`,
 );
 
-type SchemaPassLease = { holder: string; pid: number; host: string; expires_at: number };
+/** The OS's start time for a pid ('' when unknown), to tell a live holder from a reused pid. */
+const processStartTime = (pid: number): string => {
+  try {
+    return String(execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }) || '').trim();
+  } catch {
+    return '';
+  }
+};
+
+let ownProcessStartTime: string | null = null;
+const selfStartTime = () => {
+  if (ownProcessStartTime === null) ownProcessStartTime = processStartTime(process.pid);
+  return ownProcessStartTime;
+};
+
+type SchemaPassLease = { holder: string; pid: number; host: string; started: string; expires_at: number };
 
 const readSchemaPassLease = (db: any): SchemaPassLease | null => {
   try {
-    return db.prepare('SELECT holder, pid, host, expires_at FROM schema_pass_lease WHERE id = 1').get() || null;
+    return db.prepare('SELECT holder, pid, host, started, expires_at FROM schema_pass_lease WHERE id = 1').get() || null;
   } catch {
     return null; // table not created yet: no lease
   }
 };
 
+// One `ps` per (pid, start time) per waiter, not one per poll.
+const holderAliveCache = new Map<string, boolean>();
+const holderProcessAlive = (lease: SchemaPassLease): boolean => {
+  const pid = Number(lease.pid);
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as { code?: string })?.code === 'ESRCH') return false;
+  }
+  const recorded = String(lease.started || '');
+  if (!recorded) return true; // start time unknown: the pid check is all we have
+  const key = `${pid}\u0000${recorded}`;
+  if (!holderAliveCache.has(key)) {
+    const current = processStartTime(pid);
+    holderAliveCache.set(key, !current || current === recorded);
+  }
+  return Boolean(holderAliveCache.get(key));
+};
+
 const schemaPassLeaseIsLive = (lease: SchemaPassLease | null): boolean => {
   if (!lease) return false;
   if (Number(lease.expires_at) <= Date.now()) return false;
-  if (String(lease.host) === hostname()) {
-    try {
-      process.kill(Number(lease.pid), 0);
-    } catch (error) {
-      if ((error as { code?: string })?.code === 'ESRCH') return false;
-    }
-  }
+  if (String(lease.host) === hostname()) return holderProcessAlive(lease);
   return true;
 };
 
@@ -1663,12 +1714,16 @@ const claimSchemaPass = (db: any, token: string): 'current' | 'claimed' | 'held'
         holder TEXT NOT NULL,
         pid INTEGER NOT NULL,
         host TEXT NOT NULL,
+        started TEXT NOT NULL DEFAULT '',
         expires_at INTEGER NOT NULL
       )`);
       const lease = readSchemaPassLease(db);
       if (lease && lease.holder !== token && schemaPassLeaseIsLive(lease)) return 'held';
-      db.prepare('INSERT OR REPLACE INTO schema_pass_lease (id, holder, pid, host, expires_at) VALUES (1, ?, ?, ?, ?)')
-        .run(token, process.pid, hostname(), Date.now() + OPEN_SCHEMA_PASS_LEASE_MS);
+      db.prepare(`
+        INSERT OR REPLACE INTO schema_pass_lease (id, holder, pid, host, started, expires_at)
+        VALUES (1, ?, ?, ?, ?, ?)
+      `).run(token, process.pid, hostname(), selfStartTime(), Date.now() + OPEN_SCHEMA_PASS_LEASE_MS);
+      traceSchemaPass('claimed', { token, took_over: lease ? lease.holder : null });
       return 'claimed';
     }).immediate();
   } catch (error) {
@@ -1677,14 +1732,54 @@ const claimSchemaPass = (db: any, token: string): 'current' | 'claimed' | 'held'
   }
 };
 
+/**
+ * Fence + heartbeat: confirm this process still holds the lease and extend it.
+ * Throws SchemaPassLeaseLost when another holder took over (or ownership cannot
+ * be confirmed because the write lock stayed busy across every attempt).
+ */
+const renewSchemaPassLease = (db: any, token: string) => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const held = db.transaction(() => Number(db.prepare(
+        'UPDATE schema_pass_lease SET expires_at = ? WHERE id = 1 AND holder = ?',
+      ).run(Date.now() + OPEN_SCHEMA_PASS_LEASE_MS, token).changes || 0) > 0).immediate();
+      if (!held) throw new SchemaPassLeaseLost('schema pass lease lost to another holder');
+      return;
+    } catch (error) {
+      if (error instanceof SchemaPassLeaseLost) throw error;
+      if (!isBusyError(error)) throw error;
+      if (attempt >= OPEN_SCHEMA_PASS_RENEW_BUSY_ATTEMPTS) {
+        throw new SchemaPassLeaseLost('schema pass lease could not be confirmed: write lock stayed busy');
+      }
+    }
+  }
+};
+
 const releaseSchemaPassLease = (db: any, token: string) => {
   db.prepare('DELETE FROM schema_pass_lease WHERE id = 1 AND holder = ?').run(token);
+};
+
+/** Release + stamp, fenced: false (nothing written) when the lease is no longer ours. */
+const finishSchemaPass = (db: any, token: string): boolean => db.transaction(() => {
+  const lease = readSchemaPassLease(db);
+  if (!lease || lease.holder !== token) return false;
+  releaseSchemaPassLease(db, token);
+  if (canaryScopedRecordIds(db) !== null) return true;
+  db.pragma(`user_version = ${openSchemaPassStamp(db)}`);
+  return true;
+}).immediate();
+
+const waitForSchemaPass = (db: any) => {
+  traceSchemaPass('waiting');
+  while (!openSchemaPassIsCurrent(db) && schemaPassLeaseIsLive(readSchemaPassLease(db))) {
+    sleepSync(OPEN_SCHEMA_PASS_POLL_MS);
+  }
 };
 
 /**
  * Run the schema pass unless this DB already carries the current stamp, with at
  * most one process running it at a time (see the lease notes above). The stamp
- * is written only after every step succeeded, in the same short transaction
+ * is written only after every step succeeded, in the same fenced transaction
  * that releases the lease, and never while canary isolation scopes the
  * whole-corpus backfills to an allowlist (a scoped pass is partial by design,
  * so it must run again once isolation is lifted).
@@ -1695,24 +1790,30 @@ const runOpenSchemaPass = (db: any) => {
   for (;;) {
     const claim = claimSchemaPass(db, token);
     if (claim === 'current') return;
-    if (claim === 'claimed') break;
-    // Another process is running the pass: wait without taking the write lock
-    // until it stamps the DB or its lease goes stale.
-    while (!openSchemaPassIsCurrent(db) && schemaPassLeaseIsLive(readSchemaPassLease(db))) {
-      sleepSync(OPEN_SCHEMA_PASS_POLL_MS);
+    if (claim === 'held') {
+      waitForSchemaPass(db);
+      continue;
     }
+    try {
+      openSchemaPassSteps.forEach((step, index) => {
+        renewSchemaPassLease(db, token);
+        traceSchemaPass('step', { token, index });
+        step(db);
+      });
+    } catch (error) {
+      if (error instanceof SchemaPassLeaseLost) {
+        traceSchemaPass('lease_lost', { token, during: 'steps', message: error.message });
+        continue;
+      }
+      try { releaseSchemaPassLease(db, token); } catch {}
+      throw error;
+    }
+    if (finishSchemaPass(db, token)) {
+      traceSchemaPass('stamped', { token });
+      return;
+    }
+    traceSchemaPass('lease_lost', { token, during: 'stamp' });
   }
-  try {
-    for (const step of openSchemaPassSteps) step(db);
-  } catch (error) {
-    try { releaseSchemaPassLease(db, token); } catch {}
-    throw error;
-  }
-  db.transaction(() => {
-    releaseSchemaPassLease(db, token);
-    if (canaryScopedRecordIds(db) !== null) return;
-    db.pragma(`user_version = ${openSchemaPassStamp(db)}`);
-  }).immediate();
 };
 
 /**
