@@ -854,30 +854,65 @@ export const resolveRawContentBody = ({ db, contentHash: hash }: { db: SqliteDat
   return row?.body == null ? null : String(row.body);
 };
 
-const normalizeLegacySnapshot = ({ db, snapshot }: { db: SqliteDatabase; snapshot: LegacySnapshot }): LegacySnapshot => {
+/** Pure: the canonical snapshot plus the raw body it must store (if any). */
+const normalizeLegacySnapshot = (snapshot: LegacySnapshot): { normalized: LegacySnapshot; raw: RawContentInput | null } => {
   const body = typeof snapshot.body === 'string' ? snapshot.body : '';
   const existingExcerpt = typeof snapshot.excerpt === 'string' ? snapshot.excerpt : '';
   const excerpt = excerptFromRawContent(body || existingExcerpt);
   const hash = body
     ? contentHash(body)
     : String(snapshot.content_hash || '').trim() || (excerpt ? contentHash(excerpt) : '');
-  if (body && hash) {
-    storeRawContent({
-      db,
-      content: {
-        content_hash: hash,
-        body,
-        raw_ref: String(snapshot.raw_ref || ''),
-        source_provider: String(snapshot.provider || snapshot.source || ''),
-      },
-    });
-  }
   const { body: _body, excerpt: _excerpt, content_hash: _contentHash, ...rest } = snapshot;
   return {
-    ...rest,
-    ...(hash ? { content_hash: hash } : {}),
-    ...(excerpt ? { excerpt } : {}),
+    normalized: {
+      ...rest,
+      ...(hash ? { content_hash: hash } : {}),
+      ...(excerpt ? { excerpt } : {}),
+    },
+    raw: body && hash ? {
+      content_hash: hash,
+      body,
+      raw_ref: String(snapshot.raw_ref || ''),
+      source_provider: String(snapshot.provider || snapshot.source || ''),
+    } : null,
   };
+};
+
+/** Pure: the write a record needs (null when already canonical). */
+const planContentAddressedEvidenceRow = (
+  row: Record<string, unknown>,
+  legacyColumns: string[],
+): { observations_json: string; raw: RawContentInput[] } | null => {
+  const observationValue = parseJson(row.observations_json);
+  const observationStore = observationValue && typeof observationValue === 'object' && !Array.isArray(observationValue)
+    ? observationValue as Record<string, unknown>
+    : {};
+  const observations = Array.isArray(observationValue)
+    ? observationValue
+    : Array.isArray(observationStore.observations) ? observationStore.observations : [];
+  const legacySnapshots = [
+    ...snapshotList(observationStore.snapshots),
+    ...snapshotList(row.source_snapshots_json),
+    ...snapshotList(row.retrieval_snapshots_json),
+    ...snapshotList(row.last_retrieval_snapshot_json),
+  ];
+  const snapshotsByKey = new Map<string, LegacySnapshot>();
+  const raw: RawContentInput[] = [];
+  for (const snapshot of legacySnapshots) {
+    const result = normalizeLegacySnapshot(snapshot);
+    if (result.raw) raw.push(result.raw);
+    snapshotsByKey.set(snapshotKey(result.normalized), result.normalized);
+  }
+  const nextObservationsJson = JSON.stringify({
+    ...observationStore,
+    observations,
+    snapshots: [...snapshotsByKey.values()],
+  });
+  const legacyHasValues = legacyColumns.some((column) => String(row[column] || '').trim() !== '');
+  // Already-canonical snapshots in observations_json.snapshots are not legacy:
+  // counting them forced a rewrite of every row with any snapshot on every run.
+  if (!legacyHasValues && String(row.observations_json || '') === nextObservationsJson) return null;
+  return { observations_json: nextObservationsJson, raw };
 };
 
 /**
@@ -885,9 +920,26 @@ const normalizeLegacySnapshot = ({ db, snapshot }: { db: SqliteDatabase; snapsho
  * observations_json.snapshots is the sole persisted snapshot history after this
  * runs; legacy snapshot columns are cleared only after their bytes are safe in
  * raw_content and their metadata has been merged.
+ *
+ * Plans without the write lock (one read of the columns it needs), then
+ * applies only the rows that need it in batches through `applyBatch` (default:
+ * one transaction per batch). Each batch re-reads and re-plans its rows, so a
+ * write that landed after planning is never overwritten with stale data. The
+ * schema pass passes a fenced applyBatch, so the write lock is held per batch,
+ * never for the whole read.
  */
-export const migrateContentAddressedEvidence = ({ db }: { db: SqliteDatabase }): number => {
-  try { db.exec("ALTER TABLE records ADD COLUMN observations_json TEXT DEFAULT ''"); } catch {}
+export const migrateContentAddressedEvidence = ({
+  db,
+  applyBatch = (fn) => db.transaction(fn)(),
+  batchSize = 200,
+}: {
+  db: SqliteDatabase;
+  applyBatch?: <T>(fn: () => T) => T;
+  batchSize?: number;
+}): number => {
+  applyBatch(() => {
+    try { db.exec("ALTER TABLE records ADD COLUMN observations_json TEXT DEFAULT ''"); } catch {}
+  });
   const columns = new Set(
     db.prepare('PRAGMA table_info(records)').all().map((row: { name?: unknown }) => String(row.name || '')),
   );
@@ -897,48 +949,25 @@ export const migrateContentAddressedEvidence = ({ db }: { db: SqliteDatabase }):
     'retrieval_snapshots_json',
     'last_retrieval_snapshot_json',
   ].filter((column) => columns.has(column));
-  const rows = db.prepare('SELECT * FROM records').all() as Array<Record<string, unknown>>;
-  const migrate = db.transaction(() => rows.reduce((count, row) => {
-    const observationValue = parseJson(row.observations_json);
-    const observationStore = observationValue && typeof observationValue === 'object' && !Array.isArray(observationValue)
-      ? observationValue as Record<string, unknown>
-      : {};
-    const observations = Array.isArray(observationValue)
-      ? observationValue
-      : Array.isArray(observationStore.observations) ? observationStore.observations : [];
-    const legacySnapshots = [
-      ...snapshotList(observationStore.snapshots),
-      ...snapshotList(row.source_snapshots_json),
-      ...snapshotList(row.retrieval_snapshots_json),
-      ...snapshotList(row.last_retrieval_snapshot_json),
-    ];
-    const snapshotsByKey = new Map<string, LegacySnapshot>();
-    for (const snapshot of legacySnapshots) {
-      const normalized = normalizeLegacySnapshot({ db, snapshot });
-      snapshotsByKey.set(snapshotKey(normalized), normalized);
-    }
-    const snapshots = [...snapshotsByKey.values()];
-    const nextObservationStore = {
-      ...observationStore,
-      observations,
-      snapshots,
-    };
-    const nextObservationsJson = JSON.stringify(nextObservationStore);
-    const legacyHasValues = legacyColumns.some((column) => String(row[column] || '').trim() !== '');
-    // Already-canonical snapshots in observations_json.snapshots are not legacy:
-    // counting them forced a rewrite of every row with any snapshot on every run.
-    const needsWrite = legacyHasValues
-      || String(row.observations_json || '') !== nextObservationsJson;
-    if (!needsWrite) return count;
-    const assignments = ['observations_json = @observations_json', ...legacyColumns.map((column) => `${column} = @empty`)];
-    db.prepare(`UPDATE records SET ${assignments.join(', ')} WHERE _row_id = @_row_id`).run({
-      _row_id: row._row_id,
-      observations_json: nextObservationsJson,
-      empty: '',
-    });
-    return count + 1;
-  }, 0));
-  return migrate();
+  const selectColumns = ['_row_id', 'observations_json', ...legacyColumns].join(', ');
+  const candidates = (db.prepare(`SELECT ${selectColumns} FROM records`).all() as Array<Record<string, unknown>>)
+    .filter((row) => planContentAddressedEvidenceRow(row, legacyColumns) !== null)
+    .map((row) => String(row._row_id));
+  const reread = db.prepare(`SELECT ${selectColumns} FROM records WHERE _row_id = ?`);
+  const update = db.prepare(`UPDATE records SET ${['observations_json = @observations_json', ...legacyColumns.map((column) => `${column} = @empty`)].join(', ')} WHERE _row_id = @_row_id`);
+  let migrated = 0;
+  for (let start = 0; start < candidates.length; start += batchSize) {
+    const ids = candidates.slice(start, start + batchSize);
+    migrated += applyBatch(() => ids.reduce((count: number, id: string) => {
+      const row = reread.get(id) as Record<string, unknown> | undefined;
+      const planned = row ? planContentAddressedEvidenceRow(row, legacyColumns) : null;
+      if (!planned) return count;
+      planned.raw.forEach((content) => storeRawContent({ db, content }));
+      update.run({ _row_id: id, observations_json: planned.observations_json, empty: '' });
+      return count + 1;
+    }, 0));
+  }
+  return migrated;
 };
 
 export type Asset = {
@@ -1540,41 +1569,58 @@ export const ensureDataAccessViews = ({ db }) => {
  */
 const OPEN_SCHEMA_PASS_REVISION = 1;
 
-const openSchemaPassSteps: Array<(db: any) => unknown> = [
-  (db) => db.exec(SCHEMA_SQL),
-  (db) => {
-    try { db.exec("ALTER TABLE records ADD COLUMN mail_last_cost_cents INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE run_state ADD COLUMN step_index INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE run_state ADD COLUMN step_total INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN pages_fetched INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN total_seen INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN new_unique INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN last_run_at TEXT DEFAULT ''"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN attempt_count INTEGER DEFAULT 0"); } catch {}
-    try { db.exec("ALTER TABLE search_tasks ADD COLUMN last_error TEXT DEFAULT ''"); } catch {}
-    try { db.exec("ALTER TABLE notification_deliveries ADD COLUMN available_at TEXT NOT NULL DEFAULT ''"); } catch {}
-    try { db.exec("UPDATE notification_deliveries SET available_at = created_at WHERE available_at = ''"); } catch {}
+type OpenSchemaPassStep = {
+  name: string;
+  run: (db: any, fenced: <T>(fn: () => T) => T) => unknown;
+  /**
+   * The step runs its own fenced write batches (read-only work in between)
+   * instead of running whole inside one fenced transaction.
+   */
+  fencesItsOwnWrites?: true;
+};
+
+const openSchemaPassSteps: OpenSchemaPassStep[] = [
+  { name: 'schema_sql', run: (db) => db.exec(SCHEMA_SQL) },
+  {
+    name: 'column_compat',
+    run: (db) => {
+      try { db.exec("ALTER TABLE records ADD COLUMN mail_last_cost_cents INTEGER DEFAULT 0"); } catch {}
+      try { db.exec("ALTER TABLE run_state ADD COLUMN step_index INTEGER DEFAULT 0"); } catch {}
+      try { db.exec("ALTER TABLE run_state ADD COLUMN step_total INTEGER DEFAULT 0"); } catch {}
+      try { db.exec("ALTER TABLE search_tasks ADD COLUMN pages_fetched INTEGER DEFAULT 0"); } catch {}
+      try { db.exec("ALTER TABLE search_tasks ADD COLUMN total_seen INTEGER DEFAULT 0"); } catch {}
+      try { db.exec("ALTER TABLE search_tasks ADD COLUMN new_unique INTEGER DEFAULT 0"); } catch {}
+      try { db.exec("ALTER TABLE search_tasks ADD COLUMN last_run_at TEXT DEFAULT ''"); } catch {}
+      try { db.exec("ALTER TABLE search_tasks ADD COLUMN attempt_count INTEGER DEFAULT 0"); } catch {}
+      try { db.exec("ALTER TABLE search_tasks ADD COLUMN last_error TEXT DEFAULT ''"); } catch {}
+      try { db.exec("ALTER TABLE notification_deliveries ADD COLUMN available_at TEXT NOT NULL DEFAULT ''"); } catch {}
+      try { db.exec("UPDATE notification_deliveries SET available_at = created_at WHERE available_at = ''"); } catch {}
+    },
   },
-  ensureRecordCompatibility,
-  (db) => migrateScoreStageData({ db }),
-  ensurePipelineEventCompatibility,
-  ensureChannelEventCompatibility,
-  ensureStalenessCompatibility,
-  ensureScoreEventCompatibility,
-  ensureContactCompatibility,
-  ensureSuppressionCompatibility,
-  ensureInboundMessageCompatibility,
-  ensureTerritoryCompatibility,
-  ensureDraftCompatibility,
-  ensureLiveInteractionLedgerCompatibility,
-  (db) => migrateContentAddressedEvidence({ db }),
-  ensureDataAccessViewsInternal,
+  { name: 'record_compat', run: ensureRecordCompatibility },
+  { name: 'score_stage_data', run: (db) => migrateScoreStageData({ db }) },
+  { name: 'pipeline_event_compat', run: ensurePipelineEventCompatibility },
+  { name: 'channel_event_compat', run: ensureChannelEventCompatibility },
+  { name: 'staleness_compat', run: ensureStalenessCompatibility },
+  { name: 'score_event_compat', run: ensureScoreEventCompatibility },
+  { name: 'contact_compat', run: ensureContactCompatibility },
+  { name: 'suppression_compat', run: ensureSuppressionCompatibility },
+  { name: 'inbound_message_compat', run: ensureInboundMessageCompatibility },
+  { name: 'territory_compat', run: ensureTerritoryCompatibility },
+  { name: 'draft_compat', run: ensureDraftCompatibility },
+  { name: 'live_interaction_ledger_compat', run: ensureLiveInteractionLedgerCompatibility },
+  {
+    name: 'content_addressed_evidence',
+    run: (db, fenced) => migrateContentAddressedEvidence({ db, applyBatch: fenced }),
+    fencesItsOwnWrites: true,
+  },
+  { name: 'data_access_views', run: ensureDataAccessViewsInternal },
 ];
 
 export const OPEN_SCHEMA_PASS_FINGERPRINT = createHash('sha256').update([
   `revision:${OPEN_SCHEMA_PASS_REVISION}`,
   SCHEMA_SQL,
-  ...openSchemaPassSteps.map((step) => step.toString()),
+  ...openSchemaPassSteps.map((step) => `${step.name}:${step.fencesItsOwnWrites ? 'own-fences' : 'fenced'}:${step.run.toString()}`),
   // Steps wrapped in a lambda above: fingerprint their bodies, not the wrapper.
   migrateContentAddressedEvidence.toString(),
   migrateScoreStageData.toString(),
@@ -1616,19 +1662,22 @@ const openSchemaPassIsCurrent = (db: any): boolean => {
  * IMMEDIATE transactions that also recheck the stamp; the pass keeps its own
  * short per-step locks.
  *
- * The lease is a fence, not just a hint: its holder token is checked — and the
- * lease renewed — in an IMMEDIATE transaction before every step and again in
- * the transaction that writes the stamp. A holder that lost the lease (it was
- * suspended or slow past expiry and another process took over) stops before
- * its next step, never stamps, and waits for the new holder like any waiter.
- * At most the one step in flight at the takeover overlaps.
+ * The lease is a fence: every schema-mutating write runs inside an IMMEDIATE
+ * transaction that first renews the lease and checks the holder token in that
+ * same transaction (runFencedSchemaWrite); the stamp transaction checks it too.
+ * A holder that lost the lease (suspended or slow past expiry while another
+ * process took over) cannot issue a single write after the takeover — not the
+ * step it was about to run, not the stamp — and waits for the new holder like
+ * any waiter. Simple steps run whole inside one fenced transaction; the one
+ * read-heavy step (content_addressed_evidence) plans without the lock and
+ * fences each write batch, so no transaction holds the write lock for long.
  *
  * Waiters poll without the write lock until the stamp is current or the lease
  * is stale: expired, or held on this host by a pid that is gone or now belongs
  * to a different process (pid reuse: the recorded process start time differs).
- * The lease table is created on demand, outside SCHEMA_SQL, so it does not
- * change the pass fingerprint. AO_SCHEMA_PASS_TRACE=1 logs lease events to
- * stderr as JSON lines.
+ * The lease table is created on demand, outside SCHEMA_SQL. AO_SCHEMA_PASS_TRACE=1
+ * logs lease and step events (including each fenced write's lock time, `locked`)
+ * to stderr as JSON lines.
  */
 const OPEN_SCHEMA_PASS_LEASE_MS = 5 * 60 * 1000;
 const OPEN_SCHEMA_PASS_POLL_MS = 100;
@@ -1733,26 +1782,48 @@ const claimSchemaPass = (db: any, token: string): 'current' | 'claimed' | 'held'
 };
 
 /**
- * Fence + heartbeat: confirm this process still holds the lease and extend it.
- * Throws SchemaPassLeaseLost when another holder took over (or ownership cannot
- * be confirmed because the write lock stayed busy across every attempt).
+ * The fence: run `fn` inside one IMMEDIATE transaction that first renews the
+ * lease and confirms this process still holds it (same transaction, under the
+ * write lock). A holder that lost the lease — however long it was paused before
+ * this point — cannot run the write: the token check fails, the transaction
+ * rolls back, and SchemaPassLeaseLost is thrown. If the write lock stays busy
+ * across every attempt, ownership cannot be confirmed and the pass is
+ * abandoned the same way (safe: the next claim recovers).
  */
-const renewSchemaPassLease = (db: any, token: string) => {
+const runFencedSchemaWrite = <T>(db: any, token: string, step: string, fn: () => T): T => {
   for (let attempt = 1; ; attempt += 1) {
+    let lockedAt = 0;
     try {
-      const held = db.transaction(() => Number(db.prepare(
-        'UPDATE schema_pass_lease SET expires_at = ? WHERE id = 1 AND holder = ?',
-      ).run(Date.now() + OPEN_SCHEMA_PASS_LEASE_MS, token).changes || 0) > 0).immediate();
-      if (!held) throw new SchemaPassLeaseLost('schema pass lease lost to another holder');
-      return;
+      const result = db.transaction(() => {
+        lockedAt = Date.now();
+        const held = Number(db.prepare(
+          'UPDATE schema_pass_lease SET expires_at = ? WHERE id = 1 AND holder = ?',
+        ).run(Date.now() + OPEN_SCHEMA_PASS_LEASE_MS, token).changes || 0) > 0;
+        if (!held) throw new SchemaPassLeaseLost(`schema pass lease lost before step ${step}`);
+        return fn();
+      }).immediate();
+      traceSchemaPass('locked', { token, step, ms: Date.now() - lockedAt });
+      return result;
     } catch (error) {
       if (error instanceof SchemaPassLeaseLost) throw error;
-      if (!isBusyError(error)) throw error;
+      // Retry only a busy BEGIN IMMEDIATE (nothing of ours ran yet).
+      if (lockedAt !== 0 || !isBusyError(error)) throw error;
       if (attempt >= OPEN_SCHEMA_PASS_RENEW_BUSY_ATTEMPTS) {
-        throw new SchemaPassLeaseLost('schema pass lease could not be confirmed: write lock stayed busy');
+        throw new SchemaPassLeaseLost(`schema pass lease could not be confirmed before step ${step}: write lock stayed busy`);
       }
     }
   }
+};
+
+/**
+ * Fault injection for tests: AO_FAULT_INJECT_SCHEMA_PASS_STOP_AT_STEP=<index>
+ * makes the lease holder SIGSTOP itself right after that step's `step` trace
+ * event (before its fenced write), so a test can expire the lease, let another
+ * process take over, and SIGCONT it.
+ */
+const faultInjectStopAtStep = (index: number) => {
+  const target = String(process.env.AO_FAULT_INJECT_SCHEMA_PASS_STOP_AT_STEP || '').trim();
+  if (target !== '' && Number(target) === index) process.kill(process.pid, 'SIGSTOP');
 };
 
 const releaseSchemaPassLease = (db: any, token: string) => {
@@ -1796,9 +1867,13 @@ const runOpenSchemaPass = (db: any) => {
     }
     try {
       openSchemaPassSteps.forEach((step, index) => {
-        renewSchemaPassLease(db, token);
-        traceSchemaPass('step', { token, index });
-        step(db);
+        traceSchemaPass('step', { token, index, name: step.name });
+        faultInjectStopAtStep(index);
+        const startedAt = Date.now();
+        const fenced = <T>(fn: () => T): T => runFencedSchemaWrite(db, token, step.name, fn);
+        if (step.fencesItsOwnWrites) step.run(db, fenced);
+        else fenced(() => step.run(db, fenced));
+        traceSchemaPass('step_done', { token, index, name: step.name, ms: Date.now() - startedAt });
       });
     } catch (error) {
       if (error instanceof SchemaPassLeaseLost) {
