@@ -3,12 +3,13 @@ import { userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 import { readConfig } from '../orchestrator/lib/config.js';
 import { flattenPipelineSteps } from '../orchestrator/lib/subpipelines.js';
-import { getDbPath, getInternalDir, resolveListDir } from '../orchestrator/runtime/paths.js';
+import { getDbPath, resolveListDir } from '../orchestrator/runtime/paths.js';
 import { openListDb } from '../orchestrator/runtime/db.js';
 import { canaryState, canaryWindow, configDigest, ensureFactorySchema, hasFactoryTable } from '../orchestrator/pipeline/factory-line.js';
 
 import { yieldStatus } from '../orchestrator/pipeline/yield-contracts.js';
 import { deriveStations, type Station } from './factory-history.js';
+import { factoryRunWindow, readWalletObservations, refreshWalletObservations } from './factory-observations.js';
 
 type Row = Record<string, unknown>;
 type Section = { rows: Row[]; as_of: string };
@@ -35,24 +36,6 @@ const median = (values: number[]) => {
 
 const minutes = (ms: number | null) => ms === null ? null : Math.round(ms / 6_000) / 10;
 
-const readWalletObservations = (listDir: string, asOf: string): Row[] => {
-  const path = join(getInternalDir(listDir), 'wallet-balances.json');
-  if (!existsSync(path)) return [{ state: 'unobserved', balance_usd: null }];
-  const data: unknown = JSON.parse(readFileSync(path, 'utf8'));
-  if (!Array.isArray(data)) throw new Error('wallet-balances.json must be an array of wallet observations.');
-  const latest = new Map<string, Row>();
-  for (const row of data) {
-    if (typeof row.wallet !== 'string' || typeof row.balance_usd !== 'number' || !Number.isFinite(row.balance_usd)) continue;
-    const timestamp = Date.parse(row.observed_at);
-    if (!Number.isFinite(timestamp) || timestamp > Date.parse(asOf)) continue;
-    const date = new Date(timestamp).toISOString();
-    if (String(latest.get(row.wallet)?.observed_at || '') < date) {
-      latest.set(row.wallet, { wallet: row.wallet, balance_usd: row.balance_usd, observed_at: date });
-    }
-  }
-  return latest.size ? [...latest.values()] : [{ state: 'unobserved', balance_usd: null }];
-};
-
 const stationEvidence = (entries: Station[]) => {
   const kinds = new Set(entries.map((entry) => entry.evidence));
   return kinds.size === 2 ? 'mixed' : kinds.values().next().value ?? 'unobserved';
@@ -74,6 +57,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
   const db = openListDb({ listDir, readonly: true });
   try {
     const now = Date.parse(asOf);
+    const run = factoryRunWindow(listDir, now);
     const hasStations = hasFactoryTable(db, 'stage_transitions');
     const observed = (hasStations ? db.prepare(`
       SELECT record_id,stage,entered_at,left_at,outcome,'observed' AS evidence FROM stage_transitions
@@ -104,8 +88,14 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       const cycle = median(advanced.filter((event) => event.evidence === 'observed')
         .map((event) => Date.parse(event.left_at) - Date.parse(event.entered_at)));
       const last = advanced.reduce((max, event) => Math.max(max, Date.parse(event.left_at)), 0);
-      const quiet = waiting.length ? Math.min(oldest, last ? now - last : oldest) : 0;
       const threshold = Math.max(600_000, (cycle ?? 0) * 5);
+      const recent = run && (run.ended === null || now - run.ended <= threshold);
+      const clock = run?.ended ?? now;
+      const progress = recent ? advanced.reduce((latest, event) => {
+        const time = Date.parse(event.left_at);
+        return time <= clock ? Math.max(latest, time) : latest;
+      }, run.started) : 0;
+      const quiet = recent ? Math.min(oldest - (now - clock), clock - progress) : 0;
       return {
         stage, waiting: entries.length ? waiting.length : null, median_age_min: minutes(median(ages)),
         oldest_age_min: waiting.length ? minutes(oldest) : null,
@@ -113,7 +103,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         advanced: advanced.length, rejected: rejected.length,
         yield: advanced.length + rejected.length ? advanced.length / (advanced.length + rejected.length) : null,
         last_advanced: last ? new Date(last).toISOString() : null,
-        stall: quiet > threshold, threshold_min: minutes(threshold),
+        stall: waiting.length > 0 && quiet >= threshold, backlog: waiting.length > 0 && !recent, threshold_min: minutes(threshold),
         evidence: stationEvidence(entries),
       };
     });
@@ -126,6 +116,8 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         ({ flag: 'STALL', stage, oldest_age_min, threshold_min })),
       ...(canary.stopped ? [{ flag: 'ANDON', stage: null }] : []),
     ];
+    const backlog = stationed.filter(({ backlog: waiting }) => waiting)
+      .map(({ stage, oldest_age_min, threshold_min }) => ({ flag: 'BACKLOG', stage, oldest_age_min, threshold_min }));
     const { share, zone } = spendPolicy(listDir, config.list?.name || basename(listDir), config.operations?.timezone);
     const dayFormat = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' });
     const dayKey = (value: string) => dayFormat.format(new Date(value));
@@ -154,7 +146,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       refusals,
       spend: [spend],
       canary: [canary],
-      stalls: [...flags, { flag: 'FLOW', last_advanced: latestAdvance ?? null, since_advanced_min: latestAdvance ? minutes(now - Date.parse(latestAdvance)) : null }],
+      stalls: [...flags, ...backlog, { flag: 'FLOW', last_advanced: latestAdvance ?? null, since_advanced_min: latestAdvance ? minutes(now - Date.parse(latestAdvance)) : null }],
       yield: topics.includes('yield') ? yieldStatus(db, listDir, config, configDigest(listDir), asOf) : [],
       stage: [stageMetrics ?? { stage: selectedStage, waiting: null, evidence: 'unobserved' }, ...details, ...stageRefusals],
       summary: [
@@ -163,7 +155,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         { station: 'Refusals · spend', waiting_or_status: `${refusalTotal} · $${spend.spent_usd.toFixed(2)} / ${share === null ? '—' : `$${share.toFixed(2)}`}` },
         { station: 'Flow', waiting_or_status: flags.length
           ? `${flags.at(-1)?.flag === 'ANDON' ? 'ANDON' : `STALL ${flags[0]?.stage}`}${flags.length > 1 ? ` (+${flags.length - 1})` : ''}`
-          : 'clear' },
+          : backlog.length ? 'BACKLOG' : 'clear' },
         { station: 'Canary', waiting_or_status: 'confidence' in canary
           ? `c${canary.confidence} · ${Math.round(canary.fraction * 100)}% · next ${canary.next_in ?? '—'}` : 'off' },
       ],
@@ -178,6 +170,22 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
 const defaultTopics = ['summary'];
 export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield'];
 
+const statusDirectories = (list: string, all: boolean) => {
+  const parent = resolveListDir(list || '.');
+  return all ? readdirSync(parent, { withFileTypes: true }).filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map((entry) => join(parent, entry.name)).filter((dir) => existsSync(getDbPath(dir))) : [resolveListDir(list)];
+};
+
+export const refreshStatusWallets = async (list: string, all: boolean) => {
+  for (const directory of statusDirectories(list, all)) {
+    const { config, errors } = readConfig(directory);
+    if (errors.length) throw new Error(`Invalid config: ${errors.join('; ')}`);
+    if (config.factory_run && existsSync(getDbPath(directory))) {
+      await refreshWalletObservations(directory, config.factory_run.wallets);
+    }
+  }
+};
+
 export const statusCommand = ({ list, all, flags, asOf, since, stage }: {
   list: string; all: boolean; flags: string[]; asOf: string; since: string; stage: string;
 }) => {
@@ -187,9 +195,7 @@ export const statusCommand = ({ list, all, flags, asOf, since, stage }: {
   const interval = /^(\d+)(m|h|d)$/.exec(since);
   if (!interval || Number(interval[1]) < 1) throw new Error('Use --since with a duration such as 30m, 1h or 1d.');
   const cutoff = new Date(timestamp - Number(interval[1]) * ({ m: 60_000, h: hour, d: 24 * hour })[interval[2]]).toISOString();
-  const parent = resolveListDir(list || '.');
-  const directories = all ? readdirSync(parent, { withFileTypes: true }).filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-    .map((entry) => join(parent, entry.name)).filter((dir) => existsSync(getDbPath(dir))) : [resolveListDir(list)];
+  const directories = statusDirectories(list, all);
   if (!directories.length) throw new Error('No list databases found in the selected directory.');
   const topics = flags.length ? [...new Set(flags)] : defaultTopics;
   const reports = directories.map((directory) => ({ lane: basename(directory), ...statusLane(directory, stamp, cutoff, stage, topics) }));

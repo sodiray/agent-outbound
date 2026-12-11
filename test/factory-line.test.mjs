@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
+import { readWalletObservations, refreshWalletObservations } from '../dist/commands/factory-observations.js';
 import { withFactoryQueue } from '../dist/orchestrator/runtime/factory-queue.js';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -92,23 +93,71 @@ test('the recorded 119 contact and 7 verification denials are grouped, persisted
   assert.match(empty.stderr, /Pipeline selected zero records/);
 });
 
-test('phase 2 observes an eight-hour stall at the recorded station and all status formats', async (t) => {
+test('cold backlog, active stall and ended-run grace retain station ages', async (t) => {
   const list = fixture(t, [{ kind: 'review', id: 'strict_email_gate' }], sample(50));
   await runPipelineDataflow({ listDir: list, clock: '2026-12-10T10:30:00.000Z' });
   const args = ['status', list, '--as-of', '2026-12-10T12:00-07:00'];
   const waiting = command(list, ...args, '--stages', '--stalls', '--refusals', '--json');
-  assert.equal(waiting.status, 1, waiting.stderr + waiting.stdout);
+  assert.equal(waiting.status, 0, waiting.stderr + waiting.stdout);
   const sections = JSON.parse(waiting.stdout);
   assert.equal(sections.stages?.rows[0].waiting, 50, waiting.stdout);
   assert.equal(sections.stages.rows[0].oldest_age_min, 510);
-  assert.equal(sections.stalls.rows[0].flag, 'STALL');
+  assert.equal(sections.stalls.rows[0].flag, 'BACKLOG');
   assert.equal(sections.stages.as_of, '2026-12-10T19:00:00.000Z');
   const markdown = command(list, ...args, '--md');
   assert.match(markdown.stdout, /^## summary\n/m);
-  assert.match(markdown.stdout, /\| Flow \| STALL strict_email_gate/);
+  assert.match(markdown.stdout, /\| Flow \| BACKLOG/);
   assert.doesNotMatch(markdown.stdout, /median_age_min|^## stages/m);
   assert.equal(sections.stages.rows[0].evidence, 'observed');
   assert.equal(JSON.parse(command(list, ...args, '--stage', 'strict_email_gate', '--json').stdout).stage.rows.length, 61);
+  const active = join(list, '.outbound/factory-run-active.json');
+  const started_at = '2026-12-10T18:40:00.000Z';
+  const writeRun = (ended_at) => writeFileSync(active, JSON.stringify({ pid: process.pid, started_at, ended_at }));
+  const flowAt = (time) => command(list, 'status', list, '--as-of', `2026-12-10T${time}:00Z`);
+  writeRun();
+  assert.match(flowAt('18:40').stdout, /\| Flow \| clear/);
+  assert.equal(flowAt('18:49').status, 0);
+  assert.equal(flowAt('18:50').status, 1);
+  assert.match(flowAt('18:50').stdout, /STALL strict_email_gate/);
+  writeRun('2026-12-10T18:51:00.000Z');
+  assert.equal(flowAt('19:01').status, 1);
+  assert.match(flowAt('19:02').stdout, /BACKLOG/);
+  writeRun('2026-12-10T18:45:00.000Z');
+  assert.equal(flowAt('18:52').status, 0);
+});
+
+test('wallet reads cache success, preserve the last good timestamp through failure and recover', async (t) => {
+  const list = fixture(t, [], []);
+  const state = { now: Date.now(), calls: 0, fail: false };
+  const clock = () => state.now;
+  const stamp = () => new Date(clock()).toISOString();
+  const observe = { monid: async () => {
+    state.calls++;
+    if (state.fail) throw new Error('fixture unreachable');
+    return 7;
+  } };
+  const refresh = () => refreshWalletObservations(list, ['monid'], observe, clock);
+  await refresh();
+  const observed = stamp();
+  state.now += 599_000;
+  await refresh();
+  assert.equal(state.calls, 1);
+  state.fail = true;
+  state.now += 1_000;
+  await refresh();
+  const outage = stamp();
+  assert.deepEqual(readWalletObservations(list, stamp()), [
+    { wallet: 'monid', balance_usd: 7, observed_at: observed, state: `unreachable since ${outage}` },
+  ]);
+  state.now += 600_000;
+  await refresh();
+  assert.match(readWalletObservations(list, stamp())[0].state, new RegExp(outage.replace('.', '\\.')));
+  state.fail = false;
+  state.now += 600_000;
+  await refresh();
+  assert.deepEqual(readWalletObservations(list, stamp()), [
+    { wallet: 'monid', balance_usd: 7, observed_at: stamp(), state: 'observed' },
+  ]);
 });
 
 test('historical status counts real passes and parks, with observation priority and as-of fences', (t) => {

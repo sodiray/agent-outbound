@@ -13,6 +13,7 @@ import { withCommandEnvironment } from '../orchestrator/runtime/providers/comman
 import { withFactoryQueue } from '../orchestrator/runtime/factory-queue.js';
 import { runSourcing } from '../orchestrator/sourcing/runner.js';
 import { assertFactoryRunning, statusCommand, statusMarkdown } from './factory-line.js';
+import { observeFactoryRun, refreshWalletObservations } from './factory-observations.js';
 
 type Id = { _row_id: string };
 type Status = ReturnType<typeof statusCommand>;
@@ -116,10 +117,13 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
     const freshAfter = Date.now() - policy.wallet_max_age_minutes * 60_000;
     const wallet = policy.wallets.find((name) => {
       const row = walletRows.find((candidate) => candidate.wallet === name);
-      return !row || Date.parse(String(row.observed_at)) < freshAfter
+      return !row || !Number.isFinite(Date.parse(String(row.observed_at))) || Date.parse(String(row.observed_at)) < freshAfter
         || (money(row.balance_usd) ?? -1) + 1e-9 < committed + estimate;
     });
-    if (wallet) return { code: 'wallet_floor', detail: `Wallet "${wallet}" lacks a fresh balance covering the $${estimate.toFixed(4)} slice estimate and prior admissions.` };
+    if (wallet) {
+      const state = walletRows.find((row) => row.wallet === wallet)?.state;
+      return { code: 'wallet_floor', detail: `Wallet "${wallet}" lacks a fresh balance covering the $${estimate.toFixed(4)} slice estimate and prior admissions.${typeof state === 'string' && state.startsWith('unreachable since ') ? ` ${state}.` : ''}` };
+    }
     if (estimate + committed > runBudget + 1e-9) return { code: 'spend_cap', detail: `Slice estimate $${estimate.toFixed(4)} exceeds remaining run budget.` };
     if (estimate + committed + Number(spend.spent_usd) + Number(spend.reserved_usd) > share + 1e-9) {
       return { code: 'spend_cap', detail: `Slice estimate $${estimate.toFixed(4)} exceeds remaining lane share.` };
@@ -128,97 +132,103 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
   };
 
   return withFactoryQueue(`lane:${listDir}`, () => withCommandEnvironment(commandEnv, async () => {
-    const started = board(['stalls', 'spend', 'wallets']);
     assertFactoryRunning(listDir, config.canary);
-    const state = { ready: readyCount(), considered: 0, reserved: 0, slices: 0 };
-    const attempted = new Set<string>();
-    const complete = (reason: string, refusal?: { code: string; detail: string }) => {
-      if (refusal) {
-        line({ event: 'refusal', ...refusal });
-        progress(`refused:${refusal.code} 1\n  ${refusal.detail}\n`);
-      }
-      line({ event: 'stop', reason, ...state });
-      return { ...state, target: until, run_id: runId, stop: reason, logfile: log, exit: reason === 'target' ? 0 : 1 };
-    };
-    if (state.ready >= until) return complete('target');
-    if (started.alerted) return complete('stall');
-    while (state.ready < until && state.considered < maxRows) {
-      if (configDigest(listDir) !== digest) return complete('config_drift');
-      const size = Math.min(policy.slice_rows, maxRows - state.considered, until - state.ready);
-      const existing = backlog(attempted, size);
-      const short = size - existing.length;
-      const estimate = (short && isolation.mode === 'off' ? policy.source_max_usd : 0) + size * policy.row_max_usd;
-      const admission = preflight(board(['spend', 'wallets']), state.reserved, estimate);
-      if (admission) return complete('budget_preflight', admission);
-      state.reserved += estimate;
-      state.slices += 1;
-      line({ event: 'admission', slice: state.slices, estimate_usd: estimate, rows: size });
-      const sourced = short && isolation.mode === 'off' ? await runSourcing({ listDir, limit: short }) : null;
-      const reportSlice = (pipeline: Awaited<ReturnType<typeof runPipelineDataflow>> | null, yields: YieldRow[] = []) => {
-        const current = board();
-        line({ event: 'slice', slice: state.slices, sourced: sourced?.inserted_total ?? 0, pipeline, board: current.sections, ...(yields.length ? { yield: yields } : {}), ...state });
-        progress(`Slice ${state.slices}: ${state.ready}/${until} ready\n${statusMarkdown(current.sections)}`);
-        for (const row of yields.filter((entry) => entry.flag === 'YIELD')) {
-          const message = yieldLine(row);
-          line({ event: 'yield', slice: state.slices, ...row, message });
-          progress(`${message}\n`);
+    const finish = observeFactoryRun(listDir);
+    try {
+      const state = { ready: readyCount(), considered: 0, reserved: 0, slices: 0 };
+      const attempted = new Set<string>();
+      const complete = (reason: string, refusal?: { code: string; detail: string }) => {
+        if (refusal) {
+          line({ event: 'refusal', ...refusal });
+          progress(`refused:${refusal.code} 1\n  ${refusal.detail}\n`);
         }
-        return current;
+        line({ event: 'stop', reason, ...state });
+        return { ...state, target: until, run_id: runId, stop: reason, logfile: log, exit: reason === 'target' ? 0 : 1 };
       };
-      if (sourced?.status === 'partial') {
-        const details = sourced.errors.map((error: unknown) => typeof error === 'string' ? error : JSON.stringify(error));
-        for (const detail of details) {
-          const code = refusalCode(detail);
-          if (code) {
-            line({ event: 'refusal', slice: state.slices, code, count: 1, detail });
-            progress(`refused:${code} 1\n  ${detail}\n`);
+      if (state.ready >= until) return complete('target');
+      while (state.ready < until && state.considered < maxRows) {
+        if (configDigest(listDir) !== digest) return complete('config_drift');
+        const size = Math.min(policy.slice_rows, maxRows - state.considered, until - state.ready);
+        const existing = backlog(attempted, size);
+        const short = size - existing.length;
+        const estimate = (short && isolation.mode === 'off' ? policy.source_max_usd : 0) + size * policy.row_max_usd;
+        await refreshWalletObservations(listDir, policy.wallets);
+        const preBoard = board(['spend', 'wallets', 'stalls']);
+        if (preBoard.alerted) return complete('stall_or_andon');
+        const admission = preflight(preBoard, state.reserved, estimate);
+        if (admission) return complete('budget_preflight', admission);
+        state.reserved += estimate;
+        state.slices += 1;
+        line({ event: 'admission', slice: state.slices, estimate_usd: estimate, rows: size });
+        const sourced = short && isolation.mode === 'off' ? await runSourcing({ listDir, limit: short }) : null;
+        const reportSlice = (pipeline: Awaited<ReturnType<typeof runPipelineDataflow>> | null, yields: YieldRow[] = []) => {
+          const current = board();
+          line({ event: 'slice', slice: state.slices, sourced: sourced?.inserted_total ?? 0, pipeline, board: current.sections, ...(yields.length ? { yield: yields } : {}), ...state });
+          progress(`Slice ${state.slices}: ${state.ready}/${until} ready\n${statusMarkdown(current.sections)}`);
+          for (const row of yields.filter((entry) => entry.flag === 'YIELD')) {
+            const message = yieldLine(row);
+            line({ event: 'yield', slice: state.slices, ...row, message });
+            progress(`${message}\n`);
           }
+          return current;
+        };
+        if (sourced?.status === 'partial') {
+          const details = sourced.errors.map((error: unknown) => typeof error === 'string' ? error : JSON.stringify(error));
+          for (const detail of details) {
+            const code = refusalCode(detail);
+            if (code) {
+              line({ event: 'refusal', slice: state.slices, code, count: 1, detail });
+              progress(`refused:${code} 1\n  ${detail}\n`);
+            }
+          }
+          line({ event: 'source_partial', slice: state.slices, details });
+          reportSlice(null);
+          return complete('source_partial');
         }
-        line({ event: 'source_partial', slice: state.slices, details });
-        reportSlice(null);
-        return complete('source_partial');
-      }
-      const scope = [...new Map([
-        ...existing, ...(sourced?.inserted_ids ?? []).map((_row_id: string) => ({ _row_id })),
-      ].map((row) => [row._row_id, row])).values()].slice(0, size);
-      if (!scope.length) {
-        reportSlice(null);
-        return complete('exhausted');
-      }
-      for (const row of scope) attempted.add(row._row_id);
-      state.considered += scope.length;
-      const yieldFrom = new Date().toISOString();
-      const pipeline = await runPipelineDataflow({
-        listDir, where: `_row_id IN (${idsSql(scope)})`,
-        factoryAdmission: (stepId, execute) => contacts.has(stepId)
-          ? withFactoryQueue('provider:contacts', execute, policy.contact_gap_ms) : execute(),
-      });
-      state.ready = readyCount();
-      const yields = (() => {
-        if (!('yield_sample' in pipeline) || !pipeline.yield_sample) return [];
-        const window = { from: yieldFrom, through: new Date().toISOString() };
-        try {
-          const rows = read((db) => assessYield(db, listDir, config, window, pipeline.yield_sample));
-          const db = openListDb({ listDir, readonly: false });
-          try { saveYieldSlice(db, digest, window, rows); } finally { db.close(); }
-          return rows;
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          line({ event: 'yield_unavailable', slice: state.slices, detail });
-          progress(`Yield unavailable for slice ${state.slices}: ${detail}\n`);
-          return [];
+        const scope = [...new Map([
+          ...existing, ...(sourced?.inserted_ids ?? []).map((_row_id: string) => ({ _row_id })),
+        ].map((row) => [row._row_id, row])).values()].slice(0, size);
+        if (!scope.length) {
+          reportSlice(null);
+          return complete('exhausted');
         }
-      })();
-      const current = reportSlice(pipeline, yields);
-      const refusals = 'refusals' in pipeline ? pipeline.refusals : [];
-      for (const { code, count, detail } of refusals) {
-        line({ event: 'refusal', slice: state.slices, code, count, detail });
-        progress(`refused:${code} ${count}\n  ${detail}\n`);
+        for (const row of scope) attempted.add(row._row_id);
+        state.considered += scope.length;
+        const yieldFrom = new Date().toISOString();
+        const pipeline = await runPipelineDataflow({
+          listDir, where: `_row_id IN (${idsSql(scope)})`,
+          factoryAdmission: (stepId, execute) => contacts.has(stepId)
+            ? withFactoryQueue('provider:contacts', execute, policy.contact_gap_ms) : execute(),
+        });
+        state.ready = readyCount();
+        const yields = (() => {
+          if (!('yield_sample' in pipeline) || !pipeline.yield_sample) return [];
+          const window = { from: yieldFrom, through: new Date().toISOString() };
+          try {
+            const rows = read((db) => assessYield(db, listDir, config, window, pipeline.yield_sample));
+            const db = openListDb({ listDir, readonly: false });
+            try { saveYieldSlice(db, digest, window, rows); } finally { db.close(); }
+            return rows;
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            line({ event: 'yield_unavailable', slice: state.slices, detail });
+            progress(`Yield unavailable for slice ${state.slices}: ${detail}\n`);
+            return [];
+          }
+        })();
+        const current = reportSlice(pipeline, yields);
+        const refusals = 'refusals' in pipeline ? pipeline.refusals : [];
+        for (const { code, count, detail } of refusals) {
+          line({ event: 'refusal', slice: state.slices, code, count, detail });
+          progress(`refused:${code} ${count}\n  ${detail}\n`);
+        }
+        if (refusals.some(({ code }) => code !== 'review_hold') || ('errored' in pipeline && pipeline.errored)) return complete('refused');
+        if (current.alerted) return complete('stall_or_andon');
       }
-      if (refusals.some(({ code }) => code !== 'review_hold') || ('errored' in pipeline && pipeline.errored)) return complete('refused');
-      if (current.alerted) return complete('stall_or_andon');
+      return complete(state.ready >= until ? 'target' : 'max_rows');
+    } finally {
+      finish();
     }
-    return complete(state.ready >= until ? 'target' : 'max_rows');
   })).catch((error: Error) => {
     const code = refusalCode(error.message);
     if (code) {

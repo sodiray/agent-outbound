@@ -160,7 +160,7 @@ import { getDbPath, getServePidPath, getServePortPath, resolveListDir } from './
 import { factoryRunCommand } from './commands/factory-run.js';
 import { lineageMarkdown } from './commands/lineage.js';
 import { withdrawCommand } from './commands/withdraw.js';
-import { canaryCommand, fullStatusTopics, statusCommand, statusMarkdown } from './commands/factory-line.js';
+import { canaryCommand, fullStatusTopics, refreshStatusWallets, statusCommand, statusMarkdown } from './commands/factory-line.js';
 import { getEnv } from './orchestrator/runtime/env.js';
 import { AgentOutboundError, failureEnvelope, successEnvelope, toStructuredError } from './orchestrator/runtime/contract.js';
 
@@ -1989,6 +1989,7 @@ const run = async () => {
     const since = consumeFlag(argv, '--since', '1h');
     const flags = [...(full ? fullStatusTopics : selected), ...(stage ? ['stage'] : [])];
     rejectUnknownFlags();
+    if (!asOf && flags.includes('wallets')) await refreshStatusWallets(list, all);
     const report = statusCommand({ list, all, flags, stage, asOf, since });
     process.stdout.write(json ? `${JSON.stringify(report.sections, null, 2)}\n` : statusMarkdown(report.sections));
     if (report.alerted) process.exitCode = 1;

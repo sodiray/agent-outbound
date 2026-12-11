@@ -86,10 +86,18 @@ Topic flags combine, and `--full` selects all the standard topics.
 When `AGENCY_SPEND_LEDGER=1`, the board reads the lane share and IANA
 timezone from `shared/spend-caps.json` beside the agency's `lanes` directory.
 The timezone defines the day for the local AO cost total. A missing or
-disabled ledger share is shown as `—`. Wallet observations, when supplied,
-come from the latest eligible entry for each wallet in the local
-`.outbound/wallet-balances.json` array of
-`{wallet, balance_usd, observed_at}` objects.
+disabled ledger share is shown as `—`. Wallet observations are stored locally in `.outbound/wallet-balances.json`.
+Live `ao status --wallets` (including `--full`) and bounded runs refresh
+configured Monid and OpenRouter balances when the last check is at least
+ten minutes old. Monid uses `monid balance -j`; OpenRouter reads `/api/v1/credits`
+and uses total credits minus usage. AO reads an OpenRouter key from the
+provider entry in its models file if present, or its normal environment
+credential. The board shows the last good balance and observation time,
+plus `unreachable since <time>` after a failed refresh. A failed check
+does not change the balance timestamp. Budget admission requires a good
+balance less than 60 minutes old by default and adequate for the estimate.
+Historical `--as-of` queries and status sections without wallets make no
+balance requests. Other wallet types can use supplied timestamped readings.
 
 Each record contributes observed station transitions once it has one at
 or before the cutoff. For other records, the board derives the latest
@@ -110,14 +118,18 @@ does not establish an entry. The full tables label evidence as `observed`,
 exists. Individual waiting rows identify their own provenance.
 Counts, ages, advances and yield combine both sources. Derived point
 events lack cycle duration, so only observed intervals contribute to the
-median pass cycle used by the stall threshold. All reads are local.
+median pass cycle used by the stall threshold.
 
-A station with waiting records raises `STALL` when both the oldest wait
-and the period since its last measured or derived pass exceed five times its median
-completed pass cycle, with a ten-minute minimum. When the station has
-no pass, AO measures from the oldest waiting entry and uses the
-ten-minute floor. `ao status` exits nonzero for a stall or an andon stop,
-including when the requested sections omit those flags.
+A cold line with waiting work shows `BACKLOG` and retains the real waiting
+ages. A bounded run opens its own clock after gaining the lane queue.
+While that run is active, a waiting station raises `STALL` when neither
+the run start, a pass during this run, nor the oldest current arrival is
+within the threshold. The threshold is five times the median observed
+completed pass cycle, with a ten-minute minimum. A completed run freezes
+that clock at its end and can show its stall for one station threshold
+afterward. A new run starts a fresh clock. The board exits nonzero for
+a stall or andon, including when the requested sections omit the alert.
+The runner checks for stalls before admission and after each completed slice.
 
 ## Lineage and withdrawal
 
