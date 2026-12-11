@@ -828,7 +828,7 @@ test('bounded where selects only the existing cohort, with no sourcing or histor
     id:'maps-cache',kind:'keyword_geo',keywords:['clinic'],geos:['Boise, ID'],
     max_pages:1,max_results:3,tool:{ server:'forbidden-source',tools:['SOURCE'] },
   }] }, factory_run:{ slice_rows:2, source_max_usd:1, default_row_estimate_usd:.01,
-    daily_share_usd:1, wallets:['local'], contact_steps:[] } }));
+    daily_share_usd:1, wallets:['local'], contact_steps:['clear'] } }));
   writeFileSync(join(list,'.outbound/wallet-balances.json'),JSON.stringify([
     { wallet:'local', balance_usd:1, observed_at:new Date().toISOString() },
   ]));
