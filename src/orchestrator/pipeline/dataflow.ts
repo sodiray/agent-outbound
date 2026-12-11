@@ -1,5 +1,5 @@
 import { classifyToolFailure, readPendingToolOriginals, readRetryWindows, type SliceToolFailure } from './factory-tool-errors.js';
-import { countYieldDecision, hasYieldContracts } from './yield-contracts.js';
+import { countYieldDecision } from './yield-contracts.js';
 import { canaryState, configDigest, ensureFactorySchema, enterStation, leaveStation, persistRefusal, refusalCode, refusalSummary, terminalArrival } from './factory-line.js';
 import { randomUUID } from 'node:crypto';
 import { readConfig } from '../lib/config.js';
@@ -1109,7 +1109,7 @@ export const runPipelineDataflow = async ({
   }
   const db = openListDb({ listDir, readonly: dryRun });
   const factory = config.canary;
-  const yieldSample = factoryAdmission && hasYieldContracts(config) ? new Map<string, { passed: number; rejected: number }>() : null;
+  const yieldSample = factoryAdmission ? new Map<string, { passed: number; rejected: number }>() : null;
   const digest = factory && !dryRun ? configDigest(listDir) : '';
   let runId = '';
   try {

@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { runPipelineDataflow } from '../dist/orchestrator/pipeline/dataflow.js';
-import { configDigest, ensureFactorySchema, refusalCode } from '../dist/orchestrator/pipeline/factory-line.js';
+import { configDigest, ensureFactorySchema, refusalCode, terminalArrival } from '../dist/orchestrator/pipeline/factory-line.js';
 import { ensureRecordColumns, openListDb, upsertRecord } from '../dist/orchestrator/runtime/db.js';
 
 const cli = new URL('../dist/cli.js', import.meta.url).pathname;
@@ -624,7 +624,7 @@ test('bounded run sources 50 ready through the native DAG and logs review and wa
   const journal = readFileSync(run.logfile, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(journal.filter((entry) => entry.event === 'slice').length, 3);
   assert.ok(journal.some((entry) => entry.event === 'refusal' && entry.code === 'review_hold'));
-  assert.match(result.stderr, /Slice 3: 50\/50 ready/);
+  assert.match(result.stderr, /Slice 3: \+1 ready this run \(50\/50\) · 0 already ready/);
   assert.match(result.stderr, /refused:review_hold 1/);
   assert.equal(journal.filter((entry) => entry.event === 'yield' && entry.flag === 'YIELD').length, 2);
   assert.ok(journal.some((entry) => entry.event === 'yield' && entry.flag === 'warming'));
@@ -636,6 +636,83 @@ test('bounded run sources 50 ready through the native DAG and logs review and wa
 
   const counters = readFileSync(join(list, 'fake.calls'), 'utf8').split('\n');
   assert.equal(counters.filter((call) => call === 'CONTACT').length, 50);
+});
+
+test('bounded run attempts the most advanced 50 of 90 pending rows and counts only their arrivals', (t) => {
+  const ready = sample(56, 'old-ready');
+  const early = sample(40, 'early');
+  const advanced = sample(50, 'advanced').map((row, index) => ({
+    ...row, fixture_tool: index % 2 === 0 ? 'keep' : 'drop',
+  }));
+  const list = fixture(t, [
+    { id: 'entry', kind: 'filter', type: 'field_check', inputs: ['business_name'],
+      conditions: [{ field: 'business_name', operator: 'is_not_empty' }] },
+    { id: 'qualified', kind: 'filter', type: 'field_check', depends_on: ['entry'], inputs: ['business_name'],
+      conditions: [{ field: 'business_name', operator: 'is_not_empty' }] },
+    { id: 'decide', kind: 'filter', type: 'field_check', depends_on: ['qualified'],
+      expect: { pass_rate: [0.1, 0.9] }, inputs: ['fixture_tool'], on_fail: 'drop',
+      conditions: [{ field: 'fixture_tool', operator: 'eq', value: 'keep' }] },
+    { id: 'unused', kind: 'filter', type: 'field_check', depends_on: ['decide'],
+      expect: { pass_rate: [0.1, 0.9] }, inputs: ['fixture_tool'],
+      when: { conditions: [{ field: 'fixture_tool', operator: 'eq', value: 'never' }] },
+      conditions: [{ field: 'fixture_tool', operator: 'is_not_empty' }] },
+  ], [...ready, ...early, ...advanced]);
+  const file = join(list, 'outbound.yaml');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...config, factory_run: {
+    slice_rows: 10, source_max_usd: 0, daily_share_usd: 1, wallets: ['local'], contact_steps: ['decide'],
+  } }));
+  writeFileSync(join(list, '.outbound/wallet-balances.json'),
+    JSON.stringify([{ wallet: 'local', balance_usd: 1, observed_at: new Date().toISOString() }]));
+  const db = openListDb({ listDir: list, readonly: false });
+  const stamp = '2026-01-01T00:00:00.000Z';
+  ensureFactorySchema(db);
+  for (const row of ready) terminalArrival(db, list, row._row_id, policy, 'old-config', stamp);
+  const event = db.prepare(`
+    INSERT INTO pipeline_events(event_id,record_id,step_id,kind,passed,reason,occurred_at)
+    VALUES (?,?,?,'filter',1,'fixture pass',?)
+  `);
+  for (const row of advanced) {
+    for (const step of ['entry', 'qualified']) event.run(`${row._row_id}:${step}`, row._row_id, step, stamp);
+  }
+  db.prepare("UPDATE records SET updated_at=? WHERE _row_id LIKE 'early-%'").run(stamp);
+  db.close();
+  const reply = command(list, 'run', list, '--until', '50', 'ready', '--budget', '1', '--max-rows', '50');
+  assert.equal(reply.status, 1, reply.stderr + reply.stdout);
+  const run = JSON.parse(reply.stdout).result;
+  assert.ok(run, reply.stderr + reply.stdout);
+  assert.deepEqual({ ready: run.ready, baseline: run.already_ready, count: run.considered, reason: run.stop },
+    { ready: 25, baseline: 56, count: 50, reason: 'max_rows' });
+  const slices = readFileSync(run.logfile, 'utf8').trim().split('\n').map(JSON.parse)
+    .filter(({ event: kind }) => kind === 'slice');
+  assert.equal(slices.length, 5);
+  assert.deepEqual(slices.flatMap(({ candidate_ids }) => candidate_ids).sort(), advanced.map(({ _row_id }) => _row_id));
+  assert.deepEqual(slices.map(({ ready_delta }) => ready_delta), [5, 5, 5, 5, 5]);
+  assert.match(reply.stderr, /Slice 5: \+5 ready this run \(25\/50\) · 56 already ready/);
+  assert.match(reply.stderr, /^fresh: entry 10 · qualified 10 · decide 10$/m);
+  assert.doesNotMatch(reply.stderr, /warming unused|0 fresh decisions/);
+});
+
+test('a lane whose whole roster is ready exits successfully without wallet admission', (t) => {
+  const rows = sample(56);
+  const list = fixture(t, [{ id: 'contact', kind: 'filter', type: 'field_check', inputs: ['business_name'],
+    conditions: [{ field: 'business_name', operator: 'is_not_empty' }] }], rows);
+  const file = join(list, 'outbound.yaml');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...config, factory_run: {
+    slice_rows: 10, source_max_usd: 0, daily_share_usd: 1, wallets: ['monid'], contact_steps: ['contact'],
+  } }));
+  const db = openListDb({ listDir: list, readonly: false });
+  ensureFactorySchema(db);
+  for (const row of rows) terminalArrival(db, list, row._row_id, policy, 'old-config', '2026-01-01T00:00:00.000Z');
+  db.close();
+  const reply = command(list, 'run', list, '--until', '50', 'ready', '--budget', '1', '--max-rows', '50');
+  assert.equal(reply.status, 0, reply.stderr + reply.stdout);
+  const run = JSON.parse(reply.stdout).result;
+  assert.deepEqual({ ready: run.ready, baseline: run.already_ready, count: run.considered, reason: run.stop },
+    { ready: 0, baseline: 56, count: 0, reason: 'no_candidates' });
+  assert.match(reply.stderr, /nothing to do/i);
+  assert.doesNotMatch(readFileSync(run.logfile, 'utf8'), /"event":"admission"/);
 });
 
 

@@ -202,6 +202,21 @@ budget, stall, and andon rules.
 
 ## Bounded-run estimates and wake-ups
 
+The ready target counts distinct arrivals in the run's own attempted scope.
+An arrival moves an uncleared row to cleared for the first time or after
+a park or withdrawal. Replaying a cleared row does not count, even when
+the config digest changes. Each slice reports its new arrivals, progress
+toward the target, and the separate starting ready count.
+
+Each slice picks in-play, uncleared rows outside review, retry and custody
+holds. The furthest actual passed or waiting station goes first, with
+older rows first within a station and untouched rows last. Native
+transitions and recorded step evidence establish the station. Sourcing
+fills only the part of a slice the backlog cannot fill. The row cap counts
+rows admitted to the pipeline, and a run with no eligible candidates ends
+successfully as `no_candidates`. The slice's fresh line lists only stations
+with new decisions. Only those stations can print a yield or warming flag.
+
 Admission logs the estimated rows per paid step, median cost from up to the
 last 200 distinct rows, and whether the sample came from the lane or its
 lineage template. A configurable row estimate (default $0.10) covers missing

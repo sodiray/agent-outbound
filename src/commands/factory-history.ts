@@ -32,7 +32,7 @@ const projectionVerdict = (status: unknown): Verdict | undefined => {
 };
 
 export const deriveStations = (
-  db: Database.Database, steps: Step[], asOf: string, observedRecords: Set<string>,
+  db: Database.Database, steps: Step[], asOf: string, observedRecords: Set<string>, scope?: Set<string>,
 ): Station[] => {
   const order = new Map(steps.map((step, index) => [step.id, { ...step, index }]));
   const visits = new Map<string, Map<string, Visit>>();
@@ -41,7 +41,7 @@ export const deriveStations = (
     WHERE julianday(occurred_at)<=julianday(?) ORDER BY julianday(occurred_at),rowid
   `).iterate(asOf) as Iterable<Event>;
   for (const event of historicalEvents) {
-    if (observedRecords.has(event.record_id) || !order.has(event.step_id)) continue;
+    if (observedRecords.has(event.record_id) || (scope && !scope.has(event.record_id)) || !order.has(event.step_id)) continue;
     const verdict = eventVerdict(event);
     if (!verdict) continue;
     const byStep = visits.get(event.record_id) ?? new Map<string, Visit>();
@@ -61,7 +61,7 @@ export const deriveStations = (
   const result: Station[] = [];
   for (const record of records) {
     const id = record._row_id;
-    if (observedRecords.has(id)) continue;
+    if (observedRecords.has(id) || (scope && !scope.has(id))) continue;
     const byStep = visits.get(id) ?? new Map<string, Visit>();
     const updated = [stamp(record.updated_at), stamp(record._updated_at)].sort().at(-1);
     if (updated && updated <= asOf) {
@@ -81,8 +81,8 @@ export const deriveStations = (
       });
     }
 
-    const scope = [...byStep.entries()];
-    for (const [stage, visit] of scope) {
+    const history = [...byStep.entries()];
+    for (const [stage, visit] of history) {
       if (visit.verdict === 'parked') continue;
       result.push({ record_id: id, stage, entered_at: visit.at, left_at: visit.at, outcome: visit.verdict, evidence: 'derived' });
     }
@@ -91,10 +91,10 @@ export const deriveStations = (
       && !['', '0', 'false', 'no', 'off'].includes(String(record.suppressed ?? '').trim().toLowerCase());
     const optedOut = updated && updated <= asOf && record.sequence_status === 'opted_out';
     if (dropped || suppressed || optedOut) continue;
-    const historicalDrop = scope.some(([stage, visit]) => visit.verdict === 'rejected' && order.get(stage)?.on_fail === 'drop');
+    const historicalDrop = history.some(([stage, visit]) => visit.verdict === 'rejected' && order.get(stage)?.on_fail === 'drop');
     if (historicalDrop) continue;
 
-    const frontier = scope.reduce<{ stage: string; visit: Visit; index: number } | undefined>((current, [stage, visit]) => {
+    const frontier = history.reduce<{ stage: string; visit: Visit; index: number } | undefined>((current, [stage, visit]) => {
       const index = order.get(stage)?.index;
       if (index === undefined || (current && current.index > index) || visit.verdict === 'rejected') return current;
       return { stage, visit, index };
