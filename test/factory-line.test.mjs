@@ -690,7 +690,7 @@ test('bounded run attempts the most advanced 50 of 90 pending rows and counts on
   assert.deepEqual(slices.map(({ ready_delta }) => ready_delta), [5, 5, 5, 5, 5]);
   assert.match(reply.stderr, /Slice 5: \+5 ready this run \(25\/50\) · 56 already ready/);
   assert.match(reply.stderr, /^fresh: entry 10 · qualified 10 · decide 10$/m);
-  assert.doesNotMatch(reply.stderr, /warming unused|0 fresh decisions/);
+  assert.doesNotMatch(reply.stderr, /warming unused|\(0 fresh decisions\)/);
 });
 
 test('a lane whose whole roster is ready exits successfully without wallet admission', (t) => {
