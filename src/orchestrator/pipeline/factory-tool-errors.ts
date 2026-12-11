@@ -107,7 +107,7 @@ export const assessSliceToolFailures = (errors: SliceToolFailure[], size: number
   const deferred = errors.filter((error) => error.wake_at);
   const byStep = [...new Set(errors.map((item) => item.step))].map((step) => {
     const items = errors.filter((item) => item.step === step);
-    const nonDeferred = new Set(items.filter((item) => !item.wake_at).map((item) => item.record_id)).size;
+    const nonDeferred = new Set(items.filter((item) => !item.retryable).map((item) => item.record_id)).size;
     const repeated = [...new Set(items.map((item) => item.category))]
       .filter((category) => previous.has(JSON.stringify([step, category]))).sort();
     const stop = (size > 0 && nonDeferred >= Math.ceil(size / 2)) || repeated.length > 0;

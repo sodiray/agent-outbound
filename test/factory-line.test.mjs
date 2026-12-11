@@ -948,7 +948,7 @@ test('tool cooldowns persist, skip old work and stop only at a repeat or half of
   inspect(permanent.list,(db) => {
     const row = db.prepare('SELECT disqualified_gate,disqualify_reason FROM records WHERE _row_id=?').get('r-000');
     assert.deepEqual(row,{disqualified_gate:'fetch_verify_site',disqualify_reason:'site_unreachable'});
-    assert.equal(db.prepare("SELECT count(*) AS n FROM pipeline_events WHERE COALESCE(wake_at,'')<>''").get().n,0);
+    assert.deepEqual(db.prepare("SELECT record_id FROM pipeline_events WHERE COALESCE(wake_at,'')<>''").all(),[{record_id:'r-001'}]);
   });
   const skip = runCase('skip legacy', ['http_521','broken','ok','ok','ok','ok','ok','ok','ok'], {legacy:true,max:8});
   assert.equal(skip.payload.stop,'max_rows',skip.result.stderr);

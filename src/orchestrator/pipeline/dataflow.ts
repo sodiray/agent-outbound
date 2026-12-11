@@ -1849,6 +1849,7 @@ export const runPipelineDataflow = async ({
         const persisted = await persistOutcome(recordState, step, outcome);
         if (failedTool) {
           if (failedTool.site_unreachable) {
+            toolFailures.push({ step: step.id, record_id: recordId, ...failedTool });
             if (writeFilterFailure({ db, record: recordState.record, stepId: step.id,
               reason: 'site_unreachable', drop: true }) === 'dropped') {
               insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,
@@ -1858,7 +1859,7 @@ export const runPipelineDataflow = async ({
             }
           }
           const wake_at = failedTool.wake_at ?? (factoryAdmission && !failedTool.site_unreachable ? toolErrorWake(now) : null);
-          toolFailures.push({ step: step.id, record_id: recordId, ...failedTool, wake_at });
+          if (!failedTool.site_unreachable) toolFailures.push({ step: step.id, record_id: recordId, ...failedTool, wake_at });
           if (wake_at) {
             insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,
               kind: step.kind, passed: false, reason: `deferred:tool_error:${failedTool.category}`,
