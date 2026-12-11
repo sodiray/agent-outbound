@@ -12,10 +12,41 @@ import { canaryState, canaryWindow, configDigest, ensureFactorySchema, hasFactor
 import { yieldStatus } from '../orchestrator/pipeline/yield-contracts.js';
 import { deriveStations, type Station } from './factory-history.js';
 import { factoryRunWindow, readWalletObservations, refreshWalletObservations } from './factory-observations.js';
+import { resolveActiveContactId } from '../orchestrator/policy/load-contacts.js';
 
 type Row = Record<string, unknown>;
 type Section = { rows: Row[]; as_of: string };
 const hour = 3_600_000;
+
+const text = (value: unknown) => String(value ?? '').trim();
+const canaryContact = (record: Row, contact?: Row) => {
+  const recordEmail = text(record.contact_email);
+  const leadEmail = text(record.lead_email);
+  const recordedType = text(record.contact_type);
+  const laneEmail = leadEmail || (recordedType === 'shared_inbox' ? text(record.shared_inbox_email) : '');
+  const email = contact ? text(contact.email) : laneEmail || recordEmail;
+  const sameMailbox = (candidate: string) => email !== '' && email.toLowerCase() === candidate.toLowerCase();
+  const laneMailbox = sameMailbox(laneEmail);
+  const canonicalMailbox = sameMailbox(recordEmail);
+  const scoped = sameMailbox(laneEmail || recordEmail);
+  const type = text(contact?.contact_type) || (scoped ? recordedType : '');
+  const shared = type === 'shared_inbox';
+  const hasContact = Boolean(type || contact || email);
+  const verifier = laneMailbox
+    ? text(record.bounceban_verdict) || text(record.contactout_verdict) || text(record.hunter_verdict) : '';
+  return {
+    contact_name: contact ? text(contact.full_name) || text(contact.name)
+      : text(laneEmail ? record.lead_name : record.contact_name),
+    contact_title: text(contact ? contact.title : laneEmail ? record.lead_title : record.contact_title),
+    contact_email: email,
+    contact_type: hasContact ? (shared ? 'shared_inbox' : 'person') : '',
+    email_readiness: text(contact?.email_readiness) || (scoped ? text(record.email_readiness) : ''),
+    email_verification_status: contact ? text(contact.email_verification_status)
+      : verifier || (canonicalMailbox ? text(record.email_verification_status) : ''),
+    identity_verdict: text(contact?.identity_verdict) || text(contact?.verification_verdict)
+      || (scoped && !shared ? text(record.identity_verdict) || text(record.verification_verdict) : ''),
+  };
+};
 
 export const assertFactoryRunning = (listDir: string, policy?: Parameters<typeof canaryState>[1]) => {
   if (!policy || !existsSync(getDbPath(listDir))) return;
@@ -286,17 +317,29 @@ export const canaryCommand = ({ action, list, sequence, verdict, note, decision,
       const { rows: _rows, count: _count, ...state } = canaryWindow(db, config.canary, configDigest(listDir), now);
       return { batches: includeVoid ? batches : batches.filter((batch) => batch.verdict !== 'void'), voided_count, pending_count, ...state };
     }
-    if (action === 'show') {
+    if (action === 'show') return db.transaction(() => {
       if (!hasFactoryTable(db, 'canary_batches')) throw new Error(`No canary batch ${sequence}.`);
       const batch = db.prepare('SELECT * FROM canary_batches WHERE seq=?').get(sequence) as { id: number } | undefined;
       if (!batch) throw new Error(`No canary batch ${sequence}.`);
-      const members = db.prepare(`
-        SELECT m.record_id,r.business_name,r.domain,r.website,r.contact_name,r.contact_title,
-          r.contact_email,r.email_verification_status,r.sequence_name,r.sequence_status,
-          r.disqualified_gate,r.disqualify_reason,r.suppressed,r.config_sha
+      const records = db.prepare(`
+        SELECT r.*,m.record_id
         FROM canary_members m LEFT JOIN records r ON r._row_id=m.record_id
         WHERE m.batch_id=? ORDER BY m.record_id
-      `).all(batch.id);
+      `).all(batch.id) as Row[];
+      const selectContact = hasFactoryTable(db, 'contacts') ? db.prepare(`
+        SELECT * FROM contacts WHERE row_id=?
+        ORDER BY CASE WHEN contact_id=? THEN 0 WHEN id=? AND id!='' THEN 1 ELSE 2 END,
+          is_primary DESC, created_at, contact_id LIMIT 1
+      `) : null;
+      const members = records.map((record) => {
+        const { record_id, business_name, domain, website, sequence_name, sequence_status,
+          disqualified_gate, disqualify_reason, suppressed, config_sha } = record;
+        const active = resolveActiveContactId(record);
+        const contact = selectContact?.get(record_id, active, active) as Row | undefined;
+        return { record_id, business_name, domain, website, ...canaryContact(record, contact),
+          cms_match_basis: text(record.cms_match_basis), operating_model: text(record.operating_model),
+          sequence_name, sequence_status, disqualified_gate, disqualify_reason, suppressed, config_sha };
+      });
       const evidence = db.prepare(`
         SELECT e.record_id,e.step_id,e.kind,e.passed,e.reason,e.occurred_at FROM pipeline_events e
         JOIN canary_members m ON m.record_id=e.record_id
@@ -307,7 +350,7 @@ export const canaryCommand = ({ action, list, sequence, verdict, note, decision,
         WHERE m.batch_id=? AND e.occurred_at<=t.entered_at ORDER BY e.occurred_at
       `).all(batch.id);
       return { batch, members, evidence };
-    }
+    })();
     const first = fromSeq || sequence;
     const last = throughSeq || first;
     const invalidVoidRange = !Number.isSafeInteger(fromSeq) || !Number.isSafeInteger(throughSeq)

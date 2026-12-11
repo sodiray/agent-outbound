@@ -27,10 +27,16 @@ a separate arrival window. The same record is counted once per fingerprint.
 
 - `ao canary list LIST` shows batches, current confidence, sampling fraction,
   the next batch's remaining arrivals and the recent verdicts.
-- `ao canary show LIST SEQ` shows member IDs, current record fields and
-  recorded pipeline evidence through each member’s terminal arrival. Use the
-  batch fingerprint to identify the
-  configuration in effect when the batch was drawn.
+- `ao canary show LIST SEQ` and `ao watch LIST next-canary` show each
+  member's current contact name, title, email, person or shared-inbox type,
+  readiness, mailbox verification and scoped identity verdict. The view
+  uses the current active contact when it has a contact row, otherwise the
+  primary contact row or the lead fields stored on the record. It shows a
+  record verdict only for the mailbox it covers. General inboxes can have
+  a blank name and title. The member also shows CMS match basis and
+  operating model when stored. JSON includes the same fields. Recorded
+  pipeline evidence stops at the member's terminal arrival. The batch
+  fingerprint identifies the configuration in effect at allocation.
 - `ao canary review LIST SEQ --verdict pass|fail --note TEXT` records the
   reviewer and a verdict. Compare the fraction of satisfactory sampled
   records against the batch's stored `pass_floor`. A fraction equal to the

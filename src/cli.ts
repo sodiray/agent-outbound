@@ -404,7 +404,7 @@ const printHelp = () => {
   process.stdout.write(`  run <list> --until N ready --budget USD [--max-rows N]\n`);
   process.stdout.write(`  withdraw <list> --since-batch SEQ [--from-step ID] [--dry-run|--yes]\n`);
   process.stdout.write(`  status <list> [--all] [--stages|--refusals|--spend|--wallets|--canary|--stalls|--yield|--full] [--stage ID] [--since 1h] [--as-of ISO] [--md|--json]\n`);
-  process.stdout.write(`  canary list|show|review|resume|void <list> [SEQ] [--include-void] [--from-seq N --through-seq M] [--verdict pass|fail] [--note TEXT] [--decision TEXT] [--reviewer NAME]\n`);
+  process.stdout.write(`  canary list|show|review|resume|void <list> [SEQ] [--include-void] [--from-seq N --through-seq M] [--verdict pass|fail] [--note TEXT] [--decision TEXT] [--reviewer NAME]\n  canary show <list> SEQ [--json]\n`);
   process.stdout.write(`  pipeline <list> [--where SQL] [--limit N] [--dry-run] [--sample N] [--concurrency N] [--rerun-step ID]\n`);
   process.stdout.write(`  score <list> [--where SQL] [--dry-run] [--sample N] [--force]\n`);
   process.stdout.write(`  generate <list> [--where SQL] [--step ID] [--dry-run] [--sample N] [--force]\n`);
@@ -2020,6 +2020,7 @@ const run = async () => {
     const includeVoid = action === 'list' && hasFlag(argv, '--include-void');
     const fromSeq = action === 'void' ? Number(consumeFlag(argv, '--from-seq', '0')) : 0;
     const throughSeq = action === 'void' ? Number(consumeFlag(argv, '--through-seq', '0')) : 0;
+    if (action === 'show') hasFlag(argv, '--json');
     out()(canaryCommand({ action, list, sequence, verdict, note, decision, reviewer, includeVoid, fromSeq, throughSeq }));
     return;
   }

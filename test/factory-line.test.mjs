@@ -224,6 +224,61 @@ test('blocking watch sees a batch formed after start, immediately sees an open b
   assert.match(timeout.stdout, /nothing happened[\s\S]*## summary/);
 });
 
+test('canary show and watch render cleared record-level mailboxes and respect the selected contact row', (t) => {
+  const rows = ['shared', 'named', 'active', 'primary', 'blank'].map((_row_id) => ({ _row_id }));
+  const list = fixture(t, [], rows);
+  const file = join(list, 'outbound.yaml');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  const canary = { ...policy, first_at: 5 };
+  writeFileSync(file, JSON.stringify({ ...config, canary }));
+  const db = openListDb({ listDir: list, readonly: false });
+  ensureFactorySchema(db);
+  ensureRecordColumns({ db, columns: [
+    'lead_email', 'lead_name', 'lead_title', 'contact_type', 'shared_inbox_email', 'email_readiness',
+    'bounceban_verdict', 'verification_verdict', 'cms_match_basis', 'operating_model', 'active_contact_id',
+  ] });
+  db.prepare(`UPDATE records SET lead_email='info@clinic.test', shared_inbox_email='info@clinic.test',
+    contact_type='shared_inbox', email_readiness='strict', bounceban_verdict='valid',
+    verification_verdict='old-person-verdict', cms_match_basis='name_zip', operating_model='skilled_home_health'
+    WHERE _row_id='shared'`).run();
+  db.prepare(`UPDATE records SET lead_email='buyer@clinic.test', lead_name='Named Buyer', lead_title='COO',
+    email_readiness='strict', bounceban_verdict='valid', verification_verdict='confirmed'
+    WHERE _row_id IN ('named','active','blank')`).run();
+  db.prepare("UPDATE records SET active_contact_id='selected' WHERE _row_id='active'").run();
+  const contact = db.prepare(`INSERT INTO contacts
+    (contact_id,row_id,full_name,title,email,email_verification_status,is_primary,created_at,updated_at)
+    VALUES (?, ?, ?, 'Director', ?, ?, ?, '2026-01-01', '2026-01-01')`);
+  contact.run('wrong', 'active', 'Primary Person', 'primary@clinic.test', 'valid', 1);
+  contact.run('selected', 'active', 'Active Person', 'active@clinic.test', 'verified', 0);
+  contact.run('small', 'primary', 'Primary Choice', 'primary@clinic.test', 'valid', 1);
+  contact.run('empty', 'blank', 'Blank Contact', '', '', 1);
+  const sha = configDigest(list);
+  for (const { _row_id } of rows) terminalArrival(db, list, _row_id, canary, sha, new Date().toISOString());
+  db.close();
+  const show = command(list, 'canary', 'show', list, '1', '--json');
+  assert.equal(show.status, 0, show.stderr + show.stdout);
+  const result = JSON.parse(show.stdout).result;
+  const members = Object.fromEntries(result.members.map((row) => [row.record_id, row]));
+  assert.deepEqual(
+    [members.shared.contact_email, members.shared.contact_type, members.shared.email_readiness,
+      members.shared.email_verification_status, members.shared.identity_verdict,
+      members.shared.cms_match_basis, members.shared.operating_model],
+    ['info@clinic.test', 'shared_inbox', 'strict', 'valid', '', 'name_zip', 'skilled_home_health'],
+  );
+  assert.deepEqual([members.named.contact_name, members.named.contact_title, members.named.contact_type, members.named.identity_verdict],
+    ['Named Buyer', 'COO', 'person', 'confirmed']);
+  assert.deepEqual([members.active.contact_name, members.active.contact_email, members.active.email_verification_status,
+    members.active.email_readiness, members.active.identity_verdict], ['Active Person', 'active@clinic.test', 'verified', '', '']);
+  assert.equal(members.primary.contact_name, 'Primary Choice');
+  assert.equal(members.blank.contact_email, '');
+  const watch = command(list, 'watch', list, 'next-canary', '--timeout', '50ms', '--json');
+  assert.equal(watch.status, 0, watch.stderr + watch.stdout);
+  assert.deepEqual(JSON.parse(watch.stdout).result, result);
+  const md = command(list, 'watch', list, 'next-canary', '--timeout', '50ms', '--md');
+  assert.equal(md.status, 0, md.stderr + md.stdout);
+  assert.match(md.stdout, /info@clinic\.test \| shared_inbox \| strict \| valid/);
+});
+
 test('blocking watch returns a new journal refusal and the final active-run slice', async (t) => {
   const list = fixture(t, [], []);
   const log = join(list, '.outbound/logs/factory-run-abc123.jsonl');
