@@ -59,6 +59,11 @@ effect on confidence.
 
 ## What counts as an arrival
 
+At opt-in, the clear baseline records eligible legacy clears without
+using canary sample slots. The optional `canary.baseline_gate` names the
+deterministic gate whose stored inputs prove clearance. Without it, AO
+uses native clear history or the last field-check gate's recorded pass.
+
 A record arrives when it first becomes cleared, or when it becomes cleared
 again after a park or withdrawal. A memoized pass, repeated qualification,
 or config change can update the evidence for a cleared row without creating

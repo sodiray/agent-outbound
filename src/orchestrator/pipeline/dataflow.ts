@@ -1,6 +1,6 @@
-import { classifyToolFailure, readPendingToolOriginals, readRetryWindows, type SliceToolFailure } from './factory-tool-errors.js';
+import { classifyToolFailure, custodyWake, readPendingToolOriginals, readRetryWindows, toolErrorWake, type SliceToolFailure } from './factory-tool-errors.js';
 import { countYieldDecision } from './yield-contracts.js';
-import { canaryState, configDigest, ensureFactorySchema, enterStation, leaveStation, persistRefusal, refusalCode, refusalSummary, terminalArrival } from './factory-line.js';
+import { baselineFactoryClears, canaryState, configDigest, ensureFactorySchema, enterStation, isLaneRefusal, leaveStation, persistRefusal, refusalCode, refusalSummary, terminalArrival } from './factory-line.js';
 import { randomUUID } from 'node:crypto';
 import { readConfig } from '../lib/config.js';
 import { validatePipelineGraph } from '../lib/pipeline-graph.js';
@@ -1115,6 +1115,7 @@ export const runPipelineDataflow = async ({
   try {
     if (factory && !dryRun) {
       ensureFactorySchema(db);
+      if (!factoryAdmission) baselineFactoryClears({ db, listDir, config, now: clockIso(clock) });
       if (canaryState(db, factory, clockIso(clock)).stopped) {
         throw new Error('ANDON stopped: record a named decision with ao canary resume before starting new work.');
       }
@@ -1835,12 +1836,18 @@ export const runPipelineDataflow = async ({
         const denial = mayRefuse ? failedTool ? failedTool.refusal : refusalCode(reason) : undefined;
         if (denial && denial !== 'review_hold') {
           persistRefusal(db, recordId, step.id, denial, reason, now, runId);
+          if (!isLaneRefusal(denial)) {
+            const wake_at = custodyWake(now);
+            insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,
+              kind: step.kind, passed: false, reason: `deferred:${denial}`, wake_at, occurred_at: now } });
+            toolFailures.push({ step: step.id, record_id: recordId, category: denial, wake_at, retryable: true,
+              site_unreachable: false, sample: failedTool?.sample ?? denial });
+          }
           summary.errors.push({ step: step.id, record_id: recordId, error: reason, refusal: denial });
           return { record: refreshRecord({ db, record: recordState.record }), resolved: false, errored: true };
         }
         const persisted = await persistOutcome(recordState, step, outcome);
         if (failedTool) {
-          toolFailures.push({ step: step.id, record_id: recordId, ...failedTool });
           if (failedTool.site_unreachable) {
             if (writeFilterFailure({ db, record: recordState.record, stepId: step.id,
               reason: 'site_unreachable', drop: true }) === 'dropped') {
@@ -1850,10 +1857,12 @@ export const runPipelineDataflow = async ({
               return { ...persisted, dropped: true };
             }
           }
-          if (failedTool.wake_at) {
+          const wake_at = failedTool.wake_at ?? (factoryAdmission && !failedTool.site_unreachable ? toolErrorWake(now) : null);
+          toolFailures.push({ step: step.id, record_id: recordId, ...failedTool, wake_at });
+          if (wake_at) {
             insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,
               kind: step.kind, passed: false, reason: `deferred:tool_error:${failedTool.category}`,
-              wake_at: failedTool.wake_at, occurred_at: now } });
+              wake_at, occurred_at: now } });
           }
         }
         if (denial === 'review_hold' || outcome.parked ||

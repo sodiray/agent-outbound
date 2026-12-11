@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { canaryFailurePair, hasFactoryTable, refusalCodes } from '../orchestrator/pipeline/factory-line.js';
 import { getDbPath, getLogsDir, resolveListDir } from '../orchestrator/runtime/paths.js';
-import { canaryCommand, statusCommand, statusMarkdown } from './factory-line.js';
+import { canaryCommand, readFactoryRefusals, statusCommand, statusMarkdown } from './factory-line.js';
 import { factoryRunWindow } from './factory-observations.js';
 
 type Row = Record<string, unknown>;
@@ -121,7 +121,14 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
       const stopped = stops.find((hit) => Date.parse(hit.at) >= (active?.started ?? armed) &&
         (!active?.runId || hit.result.run?.run_id === active.runId));
       if (stopped) hits.push(stopped);
-      return hits.sort(byTime)[0] ?? (active ? undefined : stops.at(-1));
+      const hit = hits.sort(byTime)[0] ?? (active ? undefined : stops.at(-1));
+      if (hit?.condition !== 'refusal') return hit;
+      const refusal = hit.result.refusal as Row;
+      const grouped = readFactoryRefusals(db, refusalSinceIso, new Date().toISOString())
+        .filter((row) => row.code === refusal.code && (!row.step_id || !refusal.step_id || row.step_id === refusal.step_id));
+      return { ...hit, result: { refusal, refusals: grouped.length ? grouped : [
+        { code: refusal.code, count: refusal.count ?? 1, detail: refusal.detail },
+      ] } };
     } finally { db.close(); }
   };
   const busy = (error: unknown) => /^SQLITE_(BUSY|LOCKED)/.test(String((error as { code?: string })?.code));
@@ -150,6 +157,9 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
 
 export const watchMarkdown = (event: Awaited<ReturnType<typeof watchFactory>>) => {
   if (event.condition === 'timeout') return `nothing happened\n\n${statusMarkdown({ summary: event.result.summary })}`;
+  if (event.condition === 'refusal') return `# refusal\n\n${statusMarkdown({
+    refusals: { rows: event.result.refusals as Row[], as_of: event.at },
+  })}`;
   const sections = Object.fromEntries(Object.entries(event.result).map(([key, rows]) =>
     [key, { rows: rows === null ? [] : Array.isArray(rows) ? rows : [rows], as_of: event.at }]));
   return `# ${event.condition}\n\n${statusMarkdown(sections)}`;

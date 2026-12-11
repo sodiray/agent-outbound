@@ -2,17 +2,19 @@ import { createHash, randomInt } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type Database from 'better-sqlite3';
-import { ensureRecordColumns } from '../runtime/db.js';
-import { stepStatusColumn } from '../lib/subpipelines.js';
+import { committedWhere, ensureRecordColumns, inPlayWhere } from '../runtime/db.js';
+import { flattenPipelineSteps, stepStatusColumn } from '../lib/subpipelines.js';
+import { evaluateFieldCheckGroup } from '../lib/conditions.js';
 
 type Db = Database.Database;
-export type CanaryPolicy = { confidence?: number; batch_size?: number; pass_floor?: number; first_at?: number };
+export type CanaryPolicy = { confidence?: number; batch_size?: number; pass_floor?: number; first_at?: number; baseline_gate?: string };
 export const refusalCodes = [
   'spend_cap', 'wallet_floor', 'rate_limited', 'monid_ack_pending',
   'monid_lease_expired', 'review_hold', 'lock_wait',
 ] as const;
 export type RefusalCode = typeof refusalCodes[number];
 export type Refusal = { code: RefusalCode; count: number; detail: string };
+export const isLaneRefusal = (code: RefusalCode) => ['spend_cap', 'wallet_floor', 'rate_limited', 'lock_wait'].includes(code);
 
 const denialPatterns: Record<RefusalCode, RegExp> = {
   spend_cap: /spend ledger: cap |spend_cap|budget_exceeded|(?:LLM(?: token)?|Tool) budget exceeded|budget ceiling exceeded|^skipped:enrichment_ceiling$/i,
@@ -55,6 +57,7 @@ export const ensureFactorySchema = (db: Db) => db.transaction(() => {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_open_station ON stage_transitions(record_id) WHERE left_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_factory_station_time ON stage_transitions(entered_at);
+    CREATE INDEX IF NOT EXISTS idx_factory_record_station ON stage_transitions(record_id,stage,id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_terminal_record ON stage_transitions(record_id,config_sha) WHERE stage='@terminal';
     CREATE INDEX IF NOT EXISTS idx_factory_terminal_order ON stage_transitions(config_sha,id) WHERE stage='@terminal';
     CREATE TABLE IF NOT EXISTS canary_batches (${batchColumns});
@@ -103,10 +106,12 @@ export const persistRefusal = (db: Db, recordId: string, stepId: string, code: R
   const detail = reason.split(/\r?\n/).find((line) => line.trim())?.trim() || code;
   const column = stepStatusColumn(stepId);
   db.transaction(() => {
-    ensureRecordColumns({ db, columns: [column] });
     db.prepare('INSERT INTO refusals(record_id,step_id,code,detail,occurred_at,run_id) VALUES (?,?,?,?,?,?)')
       .run(recordId, stepId, code, detail, at, runId);
-    db.prepare(`UPDATE records SET "${column}"=? WHERE _row_id=?`).run(`refused:${code}`, recordId);
+    if (recordId && stepId) {
+      ensureRecordColumns({ db, columns: [column] });
+      db.prepare(`UPDATE records SET "${column}"=? WHERE _row_id=?`).run(`refused:${code}`, recordId);
+    }
   }).immediate();
 };
 
@@ -177,10 +182,52 @@ export const canaryWindow = (db: Db, policy: CanaryPolicy, digest: string, asOf:
     SELECT MAX(t.id) AS id,t.record_id FROM stage_transitions t
     ${marker ? 'JOIN factory_clear_state c ON c.record_id=t.record_id AND c.is_clear=1' : ''}
     WHERE t.config_sha=? AND t.stage=? AND t.id>? AND t.entered_at<=?
+      AND NOT EXISTS (SELECT 1 FROM stage_transitions b WHERE b.record_id=t.record_id
+        AND b.stage='@baseline' AND b.id>t.id AND b.entered_at>=t.entered_at AND b.left_at<=?)
     GROUP BY t.record_id ORDER BY id LIMIT ?
-  `).all(digest, marker ? '@canary_arrival' : '@terminal', occupied?.through_transition ?? 0, asOf, count ?? 0) as { id: number; record_id: string }[] : [];
+  `).all(digest, marker ? '@canary_arrival' : '@terminal', occupied?.through_transition ?? 0, asOf, asOf, count ?? 0) as { id: number; record_id: string }[] : [];
   return { ...state, rows, count, next_in: count === null ? null : count - rows.length };
 };
+
+type BaselineConfig = Parameters<typeof flattenPipelineSteps>[0] & { canary?: CanaryPolicy };
+export const baselineFactoryClears = ({ db, listDir, config, now, ids, through = now }: {
+  db: Db; listDir: string; config: BaselineConfig; now: string; ids?: string[]; through?: string;
+}) => db.transaction(() => {
+  const steps = flattenPipelineSteps(config);
+  const explicit = config.canary?.baseline_gate;
+  const step = explicit ? steps.find(({ id }) => id === explicit) : steps.at(-1);
+  const rule = step?.kind === 'filter' && step.type === 'field_check' && Array.isArray(step.conditions)
+    && step.conditions.length && !step.when ? step : undefined;
+  if ((explicit || ids) && !rule) throw new Error('The canary baseline needs a deterministic, unconditional field-check gate.');
+  if (!Number.isFinite(Date.parse(through)) || Date.parse(through) > Date.parse(now)) throw new Error('Invalid baseline arrival cutoff.');
+  const selected = ids ? new Set(ids) : null;
+  const rows = db.prepare(`
+    SELECT r.*,c.is_clear FROM records r LEFT JOIN factory_clear_state c ON c.record_id=r._row_id
+    WHERE ${inPlayWhere('r')} AND NOT COALESCE(${committedWhere('r')},0) AND COALESCE(r.review_flagged_at,'')=''
+      AND COALESCE(c.is_clear,1)=1
+  `).all() as (Record<string, unknown> & { _row_id: string; is_clear: number | null })[];
+  const marker = db.prepare("SELECT 1 FROM stage_transitions WHERE record_id=? AND stage='@baseline'");
+  const genuine = db.prepare("SELECT 1 FROM stage_transitions WHERE record_id=? AND stage='@canary_arrival'");
+  const insert = db.prepare("INSERT INTO stage_transitions(record_id,stage,entered_at,left_at,outcome,config_sha) VALUES (?,'@baseline',?,?,'baseline',?)");
+  const latch = db.prepare('INSERT OR IGNORE INTO factory_clear_state(record_id,is_clear) VALUES (?,1)');
+  const passed = db.prepare(`SELECT passed FROM pipeline_events WHERE record_id=? AND step_id=? AND occurred_at<=?
+    AND COALESCE(reason,'') NOT LIKE 'skipped:%' ORDER BY occurred_at DESC,rowid DESC LIMIT 1`);
+  const candidates = rows.filter((row) => {
+    if (selected && !selected.has(row._row_id)) return false;
+    if (!rule) return row.is_clear === 1;
+    const eligible = row.is_clear === 1 || Boolean(explicit) || passed.get(row._row_id, String(rule.id), through)?.passed === 1;
+    return eligible && evaluateFieldCheckGroup({ row, conditions: rule.conditions as unknown[],
+      match: String(rule.match ?? 'all'), listDir }).passed;
+  });
+  if (selected && candidates.length !== selected.size) throw new Error('A reviewed baseline ID is missing, parked, or no longer meets the clear gate.');
+  const seeded = candidates.filter(({ _row_id }) => !marker.get(_row_id) && (selected || !genuine.get(_row_id)));
+  const digest = configDigest(listDir);
+  for (const { _row_id } of seeded) {
+    latch.run(_row_id);
+    insert.run(_row_id, through, now, digest);
+  }
+  return { gate: rule ? String(rule.id) : null, baseline: seeded.map(({ _row_id }) => _row_id), through };
+}).immediate();
 
 export const terminalArrival = (db: Db, listDir: string, recordId: string, policy: CanaryPolicy, digest: string, now: string) => db.transaction(() => {
   db.prepare("UPDATE stage_transitions SET left_at=?,outcome='moved' WHERE record_id=? AND left_at IS NULL")

@@ -7,7 +7,7 @@ import { readConfig } from '../orchestrator/lib/config.js';
 import { flattenPipelineSteps } from '../orchestrator/lib/subpipelines.js';
 import { getDbPath, resolveListDir } from '../orchestrator/runtime/paths.js';
 import { openListDb } from '../orchestrator/runtime/db.js';
-import { canaryState, canaryWindow, configDigest, ensureFactorySchema, hasFactoryTable } from '../orchestrator/pipeline/factory-line.js';
+import { baselineFactoryClears, canaryState, canaryWindow, configDigest, ensureFactorySchema, hasFactoryTable } from '../orchestrator/pipeline/factory-line.js';
 
 import { yieldStatus } from '../orchestrator/pipeline/yield-contracts.js';
 import { deriveStations, type Station } from './factory-history.js';
@@ -84,6 +84,32 @@ const spendPolicy = (listDir: string, lane: string, timezone?: string) => {
   return { share: typeof share === 'number' && Number.isFinite(share) && share >= 0 ? share : null, zone: caps.timezone };
 };
 
+export const readFactoryRefusals = (db: ReturnType<typeof openListDb>, cutoff: string, asOf: string) => {
+  const toolStops = hasFactoryTable(db, 'factory_tool_stops');
+  const refusals = hasFactoryTable(db, 'refusals') ? db.prepare(`
+    SELECT code,count(*) AS count FROM refusals WHERE occurred_at BETWEEN ? AND ?
+    GROUP BY code ORDER BY count DESC,code
+  `).all(cutoff, asOf) as Row[] : [];
+  if (toolStops) {
+    const toolRows = db.prepare(`SELECT step_id, count, detail, evidence, occurred_at
+      FROM factory_tool_stops WHERE occurred_at BETWEEN ? AND ? ORDER BY id DESC`).all(cutoff,asOf) as {
+      step_id: string; count: number; detail: string; evidence: string; occurred_at: string;
+    }[];
+    const byStep = new Map<string, Row>();
+    for (const row of toolRows) {
+      const existing = byStep.get(row.step_id);
+      const evidence = JSON.parse(row.evidence);
+      const categories = { ...(existing?.categories as Record<string, number> | undefined) };
+      for (const [key, count] of Object.entries(evidence.categories as Record<string, number>)) categories[key] = (categories[key] ?? 0) + count;
+      byStep.set(row.step_id, { code: 'tool_error', step_id: row.step_id,
+        count: Number(existing?.count ?? 0) + row.count, categories, retryable: (existing?.retryable ?? true) && evidence.retryable,
+        detail: existing?.detail ?? row.detail });
+    }
+    refusals.push(...byStep.values());
+  }
+  return refusals;
+};
+
 const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage: string, topics: string[]) => {
   const { config, errors } = readConfig(listDir);
   if (errors.length) throw new Error(`Invalid config: ${errors.join('; ')}`);
@@ -104,31 +130,10 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
     const cooling = new Set([...retryWindows, ...blockedOriginals]
       .map(({ record_id, step_id }) => JSON.stringify([record_id, step_id])));
     const transitions = [
-      ...observed.filter((entry) => entry.stage !== '@terminal' && entry.stage !== '@canary_arrival'),
-      ...deriveStations(db, stepIds, asOf, new Set(observed.map((entry) => entry.record_id))),
+      ...observed.filter((entry) => !entry.stage.startsWith('@')),
+      ...deriveStations(db, stepIds, asOf, new Set(observed.filter((entry) => entry.stage !== '@baseline').map((entry) => entry.record_id))),
     ];
-    const toolStops = hasFactoryTable(db, 'factory_tool_stops');
-    const refusals = hasFactoryTable(db, 'refusals') ? db.prepare(`
-      SELECT code,count(*) AS count FROM refusals WHERE occurred_at BETWEEN ? AND ?
-      GROUP BY code ORDER BY count DESC,code
-    `).all(cutoff, asOf) as Row[] : [];
-    if (toolStops) {
-      const toolRows = db.prepare(`SELECT step_id, count, detail, evidence, occurred_at
-        FROM factory_tool_stops WHERE occurred_at BETWEEN ? AND ? ORDER BY id DESC`).all(cutoff,asOf) as {
-        step_id: string; count: number; detail: string; evidence: string; occurred_at: string;
-      }[];
-      const byStep = new Map<string, Row>();
-      for (const row of toolRows) {
-        const existing = byStep.get(row.step_id);
-        const evidence = JSON.parse(row.evidence);
-        const categories = { ...(existing?.categories as Record<string, number> | undefined) };
-        for (const [key, count] of Object.entries(evidence.categories as Record<string, number>)) categories[key] = (categories[key] ?? 0) + count;
-        byStep.set(row.step_id, { code: 'tool_error', step_id: row.step_id,
-          count: Number(existing?.count ?? 0) + row.count, categories, retryable: (existing?.retryable ?? true) && evidence.retryable,
-          detail: existing?.detail ?? row.detail });
-      }
-      refusals.push(...byStep.values());
-    }
+    const refusals = readFactoryRefusals(db, cutoff, asOf);
     const stages = [...new Map([
       ...stepIds.map((step) => [step.id, [] as Station[]] as const),
       ...transitions.map((event) => [event.stage, [] as Station[]] as const),
@@ -207,7 +212,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       SELECT record_id,code,detail,occurred_at FROM refusals WHERE step_id=? AND occurred_at<=?
       ORDER BY occurred_at DESC,id DESC LIMIT 10
     `).all(selectedStage, asOf) as Row[] : [];
-    if (selectedStage && toolStops) stageRefusals.push(...db.prepare(`
+    if (selectedStage && hasFactoryTable(db, 'factory_tool_stops')) stageRefusals.push(...db.prepare(`
       SELECT 'tool_error' AS code,step_id,count,detail,occurred_at FROM factory_tool_stops
       WHERE step_id=? AND occurred_at<=? ORDER BY occurred_at DESC,id DESC LIMIT 10`).all(selectedStage,asOf) as Row[]);
     const available: Record<string, Row[]> = {
@@ -293,11 +298,11 @@ export const statusMarkdown = (sections: Record<string, Section>) => Object.entr
   ].join('\n');
 }).join('\n');
 
-export const canaryCommand = ({ action, list, sequence, verdict, note, decision, reviewer, includeVoid = false, fromSeq = 0, throughSeq = 0 }: {
+export const canaryCommand = ({ action, list, sequence, verdict, note, decision, reviewer, includeVoid = false, fromSeq = 0, throughSeq = 0, legacyIds = '', through = '' }: {
   action: string; list: string; sequence: number; verdict: string; note: string; decision: string; reviewer: string;
-  includeVoid?: boolean; fromSeq?: number; throughSeq?: number;
+  includeVoid?: boolean; fromSeq?: number; throughSeq?: number; legacyIds?: string; through?: string;
 }) => {
-  if (!['list', 'show', 'review', 'resume', 'void'].includes(action)) throw new Error('Use canary list, show, review, resume, or void.');
+  if (!['list', 'show', 'review', 'resume', 'void', 'baseline'].includes(action)) throw new Error('Use canary list, show, review, resume, void, or baseline.');
   if (['show', 'review'].includes(action) && (!Number.isSafeInteger(sequence) || sequence < 1)) {
     throw new Error('A positive canary batch sequence is required.');
   }
@@ -309,6 +314,13 @@ export const canaryCommand = ({ action, list, sequence, verdict, note, decision,
   const now = new Date().toISOString();
   const actor = reviewer.trim() || userInfo().username;
   try {
+    if (action === 'baseline') {
+      if (Boolean(legacyIds) !== Boolean(through)) throw new Error('Exact legacy repair needs both --legacy-ids and --through.');
+      const ids = legacyIds ? readFileSync(legacyIds,'utf8').split(/\r?\n/).map(text).filter(Boolean) : undefined;
+      if (ids && (!ids.length || new Set(ids).size !== ids.length)) throw new Error('Legacy baseline needs a nonempty list of unique row IDs.');
+      ensureFactorySchema(db);
+      return baselineFactoryClears({ db, listDir, config, now, ids, through: through || now });
+    }
     if (action === 'list') {
       const batches = hasFactoryTable(db, 'canary_batches')
         ? db.prepare('SELECT * FROM canary_batches ORDER BY seq').all() as { verdict: string | null }[] : [];

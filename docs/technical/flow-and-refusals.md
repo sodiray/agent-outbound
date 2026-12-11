@@ -208,6 +208,13 @@ a park or withdrawal. Replaying a cleared row does not count, even when
 the config digest changes. Each slice reports its new arrivals, progress
 toward the target, and the separate starting ready count.
 
+Install and run entry seed legacy clears as `@baseline` markers after
+checking the configured deterministic clear gate or historical clearance.
+Baseline markers affect the starting count and never fill a canary window.
+An exact historical repair can exclude false arrivals through a reviewed
+timestamp while preserving their original transition rows and any later
+true re-clear. Canary voids retain the original members and an audit note.
+
 Each slice picks in-play, uncleared rows outside review, retry and custody
 holds. The furthest actual passed or waiting station goes first, with
 older rows first within a station and untouched rows last. Native
@@ -242,6 +249,15 @@ start, or since arm time for an idle lane. `--since` supplies an ISO
 timestamp or a duration such as `1h` for `refusal` and `any`. `any`
 names the earliest eligible current event, falling back to the latest
 recorded run stop when idle. Timeout returns the board with exit 2.
+For a refusal, watch prints the same grouped rows as status for its
+matching code and time window. JSON also carries the triggering event.
+
+Row custody refusals defer the row and let other candidates proceed.
+An acknowledgement refusal records a wake time 30 minutes later. An
+unresolved original remains fenced until reconciliation. An isolated
+tool error defers with its retry window. Spend cap, wallet floor,
+provider-wide rate limits, lock wait and andon stop admission. Repeating
+tool or custody mechanisms on consecutive slices stop the bounded run.
 
 ## Tool failures and retry windows
 

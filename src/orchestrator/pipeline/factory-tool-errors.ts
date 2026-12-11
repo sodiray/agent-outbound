@@ -8,6 +8,8 @@ export type ToolFailure = {
 export type SliceToolFailure = ToolFailure & { step: string; record_id: string };
 type FaultEnvelope = { retryable?: unknown; category?: unknown; failures?: { category?: unknown; service?: unknown }[] };
 const hours = 3_600_000;
+export const custodyWake = (at: string) => new Date(Date.parse(at) + hours / 2).toISOString();
+export const toolErrorWake = (at: string) => new Date(Date.parse(at) + 6 * hours).toISOString();
 const dns = /^(?:dns(?:_.*)?|nxdomain|enotfound|eai_noname|err_name_not_resolved)$/i;
 const block = /^(?:http_403|http_429|.*bot[-_ ]?block.*)$/i;
 const categoryName = (value: unknown) =>
@@ -101,12 +103,13 @@ const tally = (items: SliceToolFailure[]) => {
 };
 
 export const assessSliceToolFailures = (errors: SliceToolFailure[], size: number, previous: Set<string>) => {
-  const categories = new Set(errors.map((error) => error.category));
+  const categories = new Set(errors.map(({ step, category }) => JSON.stringify([step, category])));
   const deferred = errors.filter((error) => error.wake_at);
   const byStep = [...new Set(errors.map((item) => item.step))].map((step) => {
     const items = errors.filter((item) => item.step === step);
     const nonDeferred = new Set(items.filter((item) => !item.wake_at).map((item) => item.record_id)).size;
-    const repeated = [...new Set(items.map((item) => item.category))].filter((category) => previous.has(category)).sort();
+    const repeated = [...new Set(items.map((item) => item.category))]
+      .filter((category) => previous.has(JSON.stringify([step, category]))).sort();
     const stop = (size > 0 && nonDeferred >= Math.ceil(size / 2)) || repeated.length > 0;
     const sample = (items.find((item) => repeated.includes(item.category)) ?? items[0]).sample;
     return { step, count: new Set(items.map((item) => item.record_id)).size, categories: tally(items),

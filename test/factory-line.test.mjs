@@ -797,6 +797,72 @@ test('a lane whose whole roster is ready exits successfully without wallet admis
   assert.doesNotMatch(readFileSync(run.logfile, 'utf8'), /"event":"admission"/);
 });
 
+test('install baselines 82 legacy clears and a later true arrival can allocate', async (t) => {
+  const ready = sample(82, 'legacy').map((row) => ({ ...row, fixture_tool: 'ready' }));
+  const list = fixture(t, [{ id: 'clear', kind: 'filter', type: 'field_check', inputs: ['fixture_tool'],
+    conditions: [{ field: 'fixture_tool', operator: 'eq', value: 'ready' }] }], ready);
+  const file = join(list, 'outbound.yaml');
+  const cfg = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...cfg, canary: { ...policy, baseline_gate: 'clear', first_at: 5 }, factory_run: {
+    slice_rows: 10, source_max_usd: 0, daily_share_usd: 1, wallets: ['local'], contact_steps: ['clear'],
+  } }));
+  const install = command(list, 'canary', 'baseline', list);
+  assert.equal(install.status, 0, install.stderr + install.stdout);
+  assert.equal(JSON.parse(install.stdout).result.baseline.length, 82);
+  const run = command(list, 'run', list, '--until', '50', 'ready', '--budget', '1', '--max-rows', '100');
+  assert.equal(run.status, 0, run.stderr + run.stdout);
+  assert.match(run.stderr, /\+0 ready this run \(0\/50\) · 82 already ready/);
+  assert.equal(JSON.parse(run.stdout).result.considered, 0);
+  const db = openListDb({ listDir: list, readonly: false });
+  assert.equal(db.prepare('SELECT count(*) n FROM canary_batches').get().n, 0);
+  const at = new Date().toISOString();
+  assert.equal(db.prepare("SELECT count(*) n FROM stage_transitions WHERE stage='@baseline'").get().n, 82);
+  for (const row of sample(5, 'new')) {
+    upsertRecord({ db, row });
+    terminalArrival(db, list, row._row_id, { ...policy, first_at: 5 }, configDigest(list), at);
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM canary_members WHERE record_id LIKE 'new-%'").get().n, 5);
+  db.close();
+});
+
+test('bounded run defers a single custody refusal and watch prints the status refusal rows', (t) => {
+  const list = fixture(t, [{ id: 'contact', kind: 'enrich', action: 'tool_call', inputs: ['_row_id'],
+    tool: { server: 'fake', tools: ['CONTACT'], effect: { class: 'data_lookup' } },
+    args_map: { row: '_row_id' }, output_map: { found: 'found' },
+    outputs: { found: { type: 'string', description: 'Fake output' } } }], sample(4));
+  const file = join(list, 'outbound.yaml');
+  const cfg = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...cfg, factory_run: {
+    slice_rows: 2, source_max_usd: 0, daily_share_usd: 5, wallets: ['local'], contact_steps: ['contact'],
+  } }));
+  writeFileSync(join(list, '.outbound/wallet-balances.json'),
+    JSON.stringify([{ wallet: 'local', balance_usd: 5, observed_at: new Date().toISOString() }]));
+  const tool = join(list, 'custody.mjs');
+  writeFileSync(tool, `
+    if (process.argv[2] === 'row-001') {
+      console.error('monid_ack_pending'); process.exit(1);
+    }
+    console.log(JSON.stringify({found:'yes'}));
+  `);
+  writeFileSync(join(list, 'mcp.json'), JSON.stringify({ mcpServers: { fake: {
+    type: 'command', command: process.execPath, args: [tool],
+    tools: [{ slug: 'CONTACT', invoke: { argv: ['{{row}}'], result: 'stdout_json' } }],
+  } } }));
+  const run = command(list, 'run', list, '--until', '3', 'ready', '--budget', '2', '--max-rows', '4');
+  assert.equal(run.status, 0, run.stderr + run.stdout);
+  assert.match(run.stderr, /deferred: 1 \(monid_ack_pending\)/);
+  assert.equal(JSON.parse(run.stdout).result.ready, 3);
+  inspect(list, (db) => {
+    const row = db.prepare("SELECT wake_at,occurred_at FROM pipeline_events WHERE reason='deferred:monid_ack_pending'").get();
+    assert.equal(Date.parse(row.wake_at)-Date.parse(row.occurred_at), 30*60_000);
+  });
+  const watch = command(list, 'watch', list, 'refusal', '--since', '1h', '--json');
+  const status = command(list, 'status', list, '--refusals', '--since', '1h', '--json');
+  assert.deepEqual(JSON.parse(watch.stdout).result.refusals, JSON.parse(status.stdout).refusals.rows);
+  const markdown = command(list, 'watch', list, 'refusal', '--since', '1h', '--md');
+  assert.match(markdown.stdout, /## refusals[\s\S]*\| monid_ack_pending \| 1 \|/);
+});
+
 
 test('tool cooldowns persist, skip old work and stop only at a repeat or half of a slice', async (t) => {
   const clock = '2026-12-11T10:29:15.279Z';

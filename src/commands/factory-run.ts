@@ -6,7 +6,7 @@ import { readConfig } from '../orchestrator/lib/config.js';
 import { flattenPipelineSteps } from '../orchestrator/lib/subpipelines.js';
 import { hasUnapprovedPipelineReview, runPipelineDataflow } from '../orchestrator/pipeline/dataflow.js';
 import { assessYield, saveYieldSlice, yieldLine, type YieldRow } from '../orchestrator/pipeline/yield-contracts.js';
-import { configDigest, hasFactoryTable, refusalCode } from '../orchestrator/pipeline/factory-line.js';
+import { baselineFactoryClears, configDigest, ensureFactorySchema, hasFactoryTable, isLaneRefusal, persistRefusal, refusalCode, type RefusalCode } from '../orchestrator/pipeline/factory-line.js';
 import { filterRecordsForCanary, assertListAccessForMutation } from '../orchestrator/policy/canary-isolation.js';
 import { committedWhere, inPlayWhere, openListDb } from '../orchestrator/runtime/db.js';
 import { getLogsDir, resolveListDir } from '../orchestrator/runtime/paths.js';
@@ -152,7 +152,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
   const readSpend = (since: string) => read((db) => factorySliceSpend({
     db, listDir, lane, tag: commandEnv.AGENCY_SPEND_RUN_TAG, since,
   }));
-  const preflight = (status: Status, accounted: ReturnType<typeof readSpend>, estimate: number) => {
+  const preflight = (status: Status, accounted: ReturnType<typeof readSpend>, estimate: number): { code: RefusalCode; detail: string } | null => {
     const spend = status.sections.spend.rows[0];
     const share = money(spend.share_usd) ?? money(policy.daily_share_usd);
     if (share === null) return { code: 'spend_cap', detail: 'No lane spend share is configured.' };
@@ -185,17 +185,29 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
     const since = new Date().toISOString();
     const finish = observeFactoryRun(listDir, runId);
     try {
+      const db = openListDb({ listDir, readonly: false });
+      try {
+        ensureFactorySchema(db);
+        const baseline = baselineFactoryClears({ db, listDir, config, now: since });
+        if (baseline.baseline.length) line({ event: 'baseline', ...baseline });
+      } finally { db.close(); }
       const snapshot = startSnapshot();
       const state = { ready: 0, already_ready: snapshot.ready, considered: 0, reserved: 0, spent: 0, slices: 0 };
       line({ event: 'start', target: until, already_ready: snapshot.ready });
       const attempted = new Set<string>();
       const priorCategories = new Set<string>();
-      const complete = (reason: string, refusal?: { code: string; detail: string }) => {
+      const complete = (reason: string, refusal?: { code: RefusalCode; detail: string }) => {
         if (refusal) {
           line({ event: 'refusal', ...refusal });
+          const db = openListDb({ listDir, readonly: false });
+          try { persistRefusal(db, '', '', refusal.code, refusal.detail, new Date().toISOString(), runId); }
+          finally { db.close(); }
           progress(`refused:${refusal.code} 1\n  ${refusal.detail}\n`);
         }
-        if (reason === 'no_candidates') progress('Nothing to do: no eligible candidates remain.\n');
+        if (reason === 'no_candidates') {
+          if (!state.slices) progress(`+0 ready this run (${state.ready}/${until}) · ${state.already_ready} already ready\n`);
+          progress('Nothing to do: no eligible candidates remain.\n');
+        }
         const exit = reason === 'target' || reason === 'no_candidates' ? 0 : 1;
         line({ event: 'stop', reason, exit, ...state });
         return { ...state, target: until, run_id: runId, stop: reason, logfile: log, exit };
@@ -315,7 +327,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
           line({ event: 'refusal', slice: state.slices, code, count, detail });
           progress(`refused:${code} ${count}\n  ${detail}\n`);
         }
-        if (refusals.some(({ code }) => code !== 'review_hold')) return complete('refused');
+        if (refusals.some(({ code }) => isLaneRefusal(code))) return complete('refused');
         if (finding.stops.length) {
           const db = openListDb({ listDir, readonly: false });
           try { saveToolStops(db, finding.stops, new Date().toISOString(), runId); } finally { db.close(); }
