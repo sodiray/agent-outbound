@@ -192,6 +192,9 @@ The operator doesn't need to know the commands. They stay in conversation; the a
 
 ## Operating a factory-line lane
 
+In the Mission workspace, `plans/.ao-lock.<lane>` protects that lane's installs, config edits, and runs, and the lane wrapper takes it for mutating commands.
+`plans/.ao-lock` protects changes to the shared AO release pointer and `shared/tools`.
+
 - `ao status <lane>` and `ao status --all` show the stations, recent refusals, spend, stalls, and canary progress. Use section flags for focused checks and `--json` for scripts.
 - `ao canary list <lane>`, `ao canary show <lane> <seq>`, and `ao canary review <lane> <seq> --verdict pass|fail` support sampling and review. Use `--note` to describe an isolated failure or a failure class. `ao canary resume <lane> --decision "..."` records the decision to resume.
 - `ao status <lane> --yield` shows the current sample against each configured or learned pass-rate band. A `YIELD` flag asks for review and leaves the line running.
