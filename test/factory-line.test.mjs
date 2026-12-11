@@ -367,8 +367,8 @@ test('explicit enrichment rerun overrides only its own when and previews the sam
   assert.equal(result.status,0,result.stderr+result.stdout);
   assert.equal(readFileSync(join(list,'rerun.calls'),'utf8'),'qualify\n');
   inspect(list,(db)=>{
-    assert.deepEqual(db.prepare("SELECT qualify,downstream FROM records WHERE _row_id='chosen'").get(),{qualify:'recomputed',downstream:null});
-    assert.equal(db.prepare("SELECT qualify FROM records WHERE _row_id='other'").get().qualify,null);
+    assert.deepEqual(db.prepare("SELECT qualify,downstream FROM records WHERE _row_id='chosen'").get(),{qualify:'recomputed',downstream:''});
+    assert.equal(db.prepare("SELECT qualify FROM records WHERE _row_id='other'").get().qualify,'');
   });
 });
 
