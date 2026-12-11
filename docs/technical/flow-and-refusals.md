@@ -193,3 +193,25 @@ stderr name each `YIELD` flag. `ao status --yield` reads the latest such
 sample from the last 24 hours when available. Yield flags diagnose changes
 in conversion. Run and status exit behavior continues to follow the existing
 budget, stall, and andon rules.
+
+## Bounded-run estimates and wake-ups
+
+Admission logs the estimated rows per paid step, median cost from up to the
+last 200 distinct rows, and whether the sample came from the lane or its
+lineage template. A configurable row estimate (default $0.10) covers missing
+history and unseen source rows. Deployments can bind historical step IDs and
+ledger label prefixes to current step IDs with `factory_run.cost_history`.
+A completed slice releases its estimate. The next admission reads actual
+costs and still-open reservations. Wallet checks subtract charges after the
+last good balance observation, without subtracting already reflected costs.
+Yield is `warming` until the slice has at least one canary batch of newly
+sourced rows and that step has enough fresh decisions.
+
+Run `ao watch LIST CONDITION` in the background. Its exit is your wake-up.
+The watcher opens SQLite read-only, retries busy or locked reads, and
+never calls a provider. `next-canary` uses the canary show payload.
+`stall` includes the affected station and wait, `andon` includes the two
+failing batches, and `run-end` includes the final slice and stop reason
+from the run journal. `refusal` starts at watch time and reads persistence
+and preflight journal refusals. `any` names the earliest matching event
+seen at a poll. Timeout returns the board with exit 2.

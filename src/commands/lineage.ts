@@ -93,6 +93,16 @@ export const validateLineage = (listDir: string, raw: Config) => {
     compare(`pipeline.${id}.gate`, gate(original), gate(actual));
     compare(`pipeline.${id}.when`, original?.when, actual?.when);
   }
+  for (const [id, parentId] of Object.entries(object(settings.lineage_prompt_from))) {
+    const actual = steps.get(id);
+    const inherited = base.get(String(parentId));
+    if (!actual || !inherited) {
+      errors.push(`Invalid prompt lineage from "${parentId}" to "${id}".`);
+      continue;
+    }
+    const prompt = (step: PipelineConfigStep) => ({ description: step.description, prompt_file: step.prompt_file });
+    compare(`pipeline.${id}.prompt`, prompt(inherited), prompt(actual));
+  }
   const originalRoles = roles(templateDir, template);
   const actualRoles = roles(listDir, raw);
   for (const key of new Set([...originalRoles.keys(), ...actualRoles.keys()])) compare(key, originalRoles.get(key), actualRoles.get(key));

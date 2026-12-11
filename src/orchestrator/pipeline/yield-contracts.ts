@@ -15,7 +15,7 @@ type YieldSpec = { id: string; kind: string; declared?: Band };
 type Window = { from: string; through: string };
 export type YieldRow = Tally & {
   stage: string; pass_rate: number | null; expect: Band; source: 'explicit' | 'lane' | 'template';
-  reference_rows: number | null; flag: 'YIELD' | null; from: string; through: string;
+  reference_rows: number | null; flag: 'YIELD' | 'warming' | null; from: string; through: string;
 };
 
 const tolerance = 0.10;
@@ -98,7 +98,7 @@ const referenceBands = (db: Db, listDir: string, config: Config, steps: YieldSpe
   return learned;
 };
 
-export const assessYield = (db: Db, listDir: string, config: Config, window: Window, sample?: Record<string, Tally>): YieldRow[] => {
+export const assessYield = (db: Db, listDir: string, config: Config, window: Window, sample?: Record<string, Tally>, minimumFresh = 0, freshRows = Number.POSITIVE_INFINITY): YieldRow[] => {
   const steps = specs(config);
   if (!steps.length) return [];
   const bands = referenceBands(db, listDir, config, steps, window.from);
@@ -109,14 +109,14 @@ export const assessYield = (db: Db, listDir: string, config: Config, window: Win
     const metrics = tallies.get(stage) ?? emptyTally();
     const total = sampleSize(metrics);
     const pass_rate = total ? metrics.passed / total : null;
-    const flag = pass_rate !== null && (pass_rate < band.expect[0] - 1e-12 || pass_rate > band.expect[1] + 1e-12)
+    const flag = minimumFresh && Math.min(total, freshRows) < minimumFresh ? 'warming' as const : pass_rate !== null && (pass_rate < band.expect[0] - 1e-12 || pass_rate > band.expect[1] + 1e-12)
       ? 'YIELD' as const : null;
     return { stage, ...metrics, pass_rate, ...band, flag, ...window };
   });
 };
 
 export const saveYieldSlice = (db: Db, digest: string, window: Window, rows: YieldRow[]) => {
-  if (!rows.some((row) => row.pass_rate !== null)) return;
+  if (!rows.some((row) => row.pass_rate !== null || row.flag === 'warming')) return;
   db.exec(`CREATE TABLE IF NOT EXISTS factory_yield_slices (
     id INTEGER PRIMARY KEY, config_sha TEXT NOT NULL, through_at TEXT NOT NULL, rows_json TEXT NOT NULL
   )`);
@@ -136,4 +136,5 @@ export const yieldStatus = (db: Db, listDir: string, config: Config, digest: str
 };
 
 export const yieldLine = (row: YieldRow) =>
+  row.flag === 'warming' ? `warming ${row.stage} (${sampleSize(row)} fresh decisions)` :
   `YIELD ${row.stage} ${((row.pass_rate ?? 0) * 100).toFixed(1)}% (${row.passed}/${sampleSize(row)}); expected ${(row.expect[0] * 100).toFixed(1)}–${(row.expect[1] * 100).toFixed(1)}% (${row.source})`;

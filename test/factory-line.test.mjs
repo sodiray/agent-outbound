@@ -1,9 +1,10 @@
 import { setTimeout as sleep } from 'node:timers/promises';
+import { estimateFactorySlice, factorySliceSpend } from '../dist/commands/factory-budget.js';
 import { readWalletObservations, refreshWalletObservations } from '../dist/commands/factory-observations.js';
 import { withFactoryQueue } from '../dist/orchestrator/runtime/factory-queue.js';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -108,6 +109,9 @@ test('cold backlog, active stall and ended-run grace retain station ages', async
   assert.match(markdown.stdout, /^## summary\n/m);
   assert.match(markdown.stdout, /\| Flow \| BACKLOG/);
   assert.doesNotMatch(markdown.stdout, /median_age_min|^## stages/m);
+  const all = command(list, ...args, '--all', '--json');
+  assert.equal(all.status, 0, all.stdout + all.stderr);
+  assert.ok(JSON.parse(all.stdout).summary.rows.every((row) => typeof row.lane === 'string'));
   assert.equal(sections.stages.rows[0].evidence, 'observed');
   assert.equal(JSON.parse(command(list, ...args, '--stage', 'strict_email_gate', '--json').stdout).stage.rows.length, 61);
   const active = join(list, '.outbound/factory-run-active.json');
@@ -158,6 +162,94 @@ test('wallet reads cache success, preserve the last good timestamp through failu
   assert.deepEqual(readWalletObservations(list, stamp()), [
     { wallet: 'monid', balance_usd: 7, observed_at: stamp(), state: 'observed' },
   ]);
+});
+
+test('slice estimator uses local row medians, parent fallback, and actual spend after settlement', (t) => {
+  const rows = sample(4, 'estimate');
+  const step = { kind: 'enrich', id: 'contact', model: 'openai/gpt-4o-mini', outputs: { email: { type: 'string' } } };
+  const list = fixture(t, [step], rows);
+  const db = openListDb({ listDir: list, readonly: false });
+  t.after(() => db.close());
+  const at = new Date().toISOString();
+  const add = db.prepare('INSERT INTO cost_events(id,step_id,record_id,usd_cost,provider,occurred_at) VALUES (?,?,?,?,?,?)');
+  for (const [index, price] of [.01,.03,.14].entries()) add.run(String(index),'pipeline_enrich:legacy',`historic-${index}`,price,'openai',at);
+  const policy = { default_row_estimate_usd: .10, contact_steps: ['contact'], cost_history: { contact: { history_step_ids: ['legacy'] } } };
+  const args = { db, listDir:list, lane:'factory-fixture', steps:[step],rows,additional:0,sourceUsd:0,policy };
+  const priced = estimateFactorySlice(args);
+  assert.deepEqual(priced.basis.steps, [{ step:'contact', rows:4,basis:'lane',history_rows:3,usd_per_row:.03 }]);
+  assert.equal(priced.estimate_usd,.12);
+  const parent = fixture(t, [step], []);
+  const template = parent.split('/').at(-1);
+  const parentDb = openListDb({ listDir: parent, readonly: false });
+  parentDb.prepare('INSERT INTO cost_events(id,step_id,record_id,usd_cost,occurred_at) VALUES (?,?,?,?,?)')
+    .run('parent','contact','parent-row',.05,at);
+  parentDb.close();
+  // Force the local database to lack the current step's history.
+  const inherited = estimateFactorySlice({ ...args, template, policy: { ...policy, cost_history: {} } });
+  assert.equal(inherited.basis.steps[0].basis, 'template');
+  assert.equal(inherited.estimate_usd,.20);
+  const spent = factorySliceSpend({ db,listDir:list,lane:'factory-fixture',day:at.slice(0,10),since:at });
+  assert.ok(Math.abs(spent.actual_usd-.18)<1e-9);
+  assert.equal(spent.open_usd,0);
+});
+
+test('blocking watch sees a batch formed after start, immediately sees an open batch, and times out', async (t) => {
+  const steps = [{ id: 'qualify', kind: 'filter', type: 'field_check', conditions: [] }];
+  const list = fixture(t, steps, sample(10));
+  const child = spawn(process.execPath, [cli, 'watch', list, 'next-canary', '--timeout', '10s', '--interval', '30ms', '--json'], {
+    env: { ...process.env, AO_GLOBAL_ROOT: join(list, 'global') },
+  });
+  const output = { stdout: '', stderr: '' };
+  child.stdout.on('data', (chunk) => { output.stdout += chunk; });
+  child.stderr.on('data', (chunk) => { output.stderr += chunk; });
+  const done = new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.once('close', resolve);
+  });
+  await sleep(500);
+  assert.equal(child.exitCode, null);
+  await runPipelineDataflow({ listDir: list });
+  assert.equal(await done, 0, output.stderr);
+  const event = JSON.parse(output.stdout);
+  assert.equal(event.condition, 'next-canary');
+  assert.equal(event.result.members.length, 5);
+  assert.ok(event.result.evidence.length >= 5);
+  const immediate = command(list, 'watch', list, 'any', '--timeout', '10ms', '--json');
+  assert.equal(immediate.status, 0, immediate.stderr);
+  assert.deepEqual(JSON.parse(immediate.stdout).result, event.result);
+  const timeout = command(list, 'watch', list, 'stall', '--timeout', '30ms', '--interval', '10ms', '--md');
+  assert.equal(timeout.status, 2, timeout.stderr);
+  assert.match(timeout.stdout, /nothing happened[\s\S]*## summary/);
+});
+
+test('blocking watch returns a new journal refusal and the final active-run slice', async (t) => {
+  const list = fixture(t, [], []);
+  const log = join(list, '.outbound/logs/factory-run-abc123.jsonl');
+  const append = (event) => appendFileSync(log, JSON.stringify({ ...event, at: new Date().toISOString() }) + '\n');
+  append({ event:'refusal',code:'wallet_floor',detail:'older refusal' });
+  const start = (...args) => {
+    const child = spawn(process.execPath, [cli,'watch',list,...args,'--timeout','8s','--interval','30ms','--json']);
+    const result = { out:'',err:'' };
+    child.stdout.on('data', (chunk) => { result.out += chunk; });
+    child.stderr.on('data', (chunk) => { result.err += chunk; });
+    return new Promise((resolve, reject) => {
+      child.on('error',reject);
+      child.once('close',(code) => {
+        if (code !== 0) reject(new Error(result.err + result.out));
+        else resolve(JSON.parse(result.out));
+      });
+    });
+  };
+  const refusal = start('refusal','--code','wallet_floor');
+  const run = start('run-end');
+  await sleep(600);
+  append({ event:'refusal',code:'spend_cap',detail:'other code' });
+  append({ event:'refusal',code:'wallet_floor',detail:'new refusal' });
+  append({ event:'slice',slice:2,ready:23,target:50 });
+  append({ event:'stop',reason:'budget_preflight',exit:1 });
+  assert.equal((await refusal).result.refusal.detail,'new refusal');
+  assert.equal((await run).result.final_slice.line,'Slice 2: 23/50 ready');
+  assert.equal((await run).result.run.reason,'budget_preflight');
 });
 
 test('historical status counts real passes and parks, with observation priority and as-of fences', (t) => {
@@ -381,7 +473,7 @@ test('bounded run sources 50 ready through the native DAG and logs review and wa
   assert.throws(() => readFileSync(join(list, 'fake.calls')), { code: 'ENOENT' });
   const deniedLog = JSON.parse(denied.stdout).result.logfile;
   assert.match(readFileSync(deniedLog, 'utf8'), /"code":"wallet_floor"/);
-  wallet(1);
+  wallet(0.0261);
   const result = command(list, ...args);
   assert.equal(result.status, 0, result.stderr + result.stdout);
   const run = JSON.parse(result.stdout).result;
@@ -393,7 +485,10 @@ test('bounded run sources 50 ready through the native DAG and logs review and wa
   assert.ok(journal.some((entry) => entry.event === 'refusal' && entry.code === 'review_hold'));
   assert.match(result.stderr, /Slice 3: 50\/50 ready/);
   assert.match(result.stderr, /refused:review_hold 1/);
-  assert.equal(journal.filter((entry) => entry.event === 'yield' && entry.flag === 'YIELD').length, 3);
+  assert.equal(journal.filter((entry) => entry.event === 'yield' && entry.flag === 'YIELD').length, 2);
+  assert.ok(journal.some((entry) => entry.event === 'yield' && entry.flag === 'warming'));
+  assert.ok(journal.filter((entry) => entry.event === 'settlement').every((entry) => entry.spent_usd === 0 && entry.open_usd === 0));
+  assert.equal(journal.find((entry) => entry.event === 'admission').basis.unseen_rows, 25);
   assert.match(result.stderr, /YIELD qualify 100.0%/);
   const latest = JSON.parse(command(list, 'status', list, '--yield', '--json').stdout).yield.rows;
   assert.deepEqual(latest, journal.filter((entry) => entry.event === 'slice').at(-1).yield);

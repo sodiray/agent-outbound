@@ -103,7 +103,8 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         advanced: advanced.length, rejected: rejected.length,
         yield: advanced.length + rejected.length ? advanced.length / (advanced.length + rejected.length) : null,
         last_advanced: last ? new Date(last).toISOString() : null,
-        stall: waiting.length > 0 && quiet >= threshold, backlog: waiting.length > 0 && !recent, threshold_min: minutes(threshold),
+        stall: waiting.length > 0 && quiet >= threshold,
+        stalled_at: quiet >= threshold ? new Date(clock - quiet + threshold).toISOString() : null, backlog: waiting.length > 0 && !recent, threshold_min: minutes(threshold),
         evidence: stationEvidence(entries),
       };
     });
@@ -112,8 +113,8 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       ? canaryWindow(db, config.canary, configDigest(listDir), asOf)
       : { rows: [], count: null, enabled: false, stopped: false };
     const flags = [
-      ...stationed.filter(({ stall }) => stall).map(({ stage, oldest_age_min, threshold_min }) =>
-        ({ flag: 'STALL', stage, oldest_age_min, threshold_min })),
+      ...stationed.filter(({ stall }) => stall).map(({ stage, oldest_age_min, threshold_min, stalled_at }) =>
+        ({ flag: 'STALL', stage, oldest_age_min, threshold_min, stalled_at })),
       ...(canary.stopped ? [{ flag: 'ANDON', stage: null }] : []),
     ];
     const backlog = stationed.filter(({ backlog: waiting }) => waiting)
@@ -172,6 +173,7 @@ export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'cana
 
 const statusDirectories = (list: string, all: boolean) => {
   const parent = resolveListDir(list || '.');
+  if (all && existsSync(getDbPath(parent))) return [parent];
   return all ? readdirSync(parent, { withFileTypes: true }).filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
     .map((entry) => join(parent, entry.name)).filter((dir) => existsSync(getDbPath(dir))) : [resolveListDir(list)];
 };

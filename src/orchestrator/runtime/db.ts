@@ -1897,7 +1897,7 @@ const runOpenSchemaPass = (db: any) => {
  * enforce canary isolation without each call site remembering to assert.
  */
 export const openListDb = ({ listDir, readonly = false }) => {
-  ensureListDirs(listDir);
+  if (!readonly) ensureListDirs(listDir);
   const dbPath = getDbPath(listDir);
   if (readonly && !existsSync(dbPath)) {
     throw new Error(`List DB does not exist: ${dbPath}`);

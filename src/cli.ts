@@ -471,7 +471,7 @@ const printHelp = () => {
   process.stdout.write(`  serve <list> [--port N]\n`);
   process.stdout.write(`  view <list> [--port N] [--no-open] [--build]\n`);
   process.stdout.write(`  reconcile <list> [--stale-minutes N]\n`);
-  process.stdout.write(`  watch <list> [--history]\n`);
+  process.stdout.write(`  watch <list> [--history]\n  watch <list> <condition> [--timeout 2h] [--interval 5s] [--code CODE] [--md|--json]\n`);
   process.stdout.write(`  kill\n`);
 };
 
@@ -2797,6 +2797,22 @@ const run = async () => {
 
   if (command === 'watch') {
     const listPath = String(argv.shift() || '.');
+    const condition = argv[0] && !argv[0].startsWith('-') ? String(argv.shift()) : '';
+    if (condition) {
+      const timeout = consumeFlag(argv, '--timeout', '2h');
+      const interval = consumeFlag(argv, '--interval', '5s');
+      const code = consumeFlag(argv, '--code', '');
+      const md = hasFlag(argv, '--md');
+      const json = hasFlag(argv, '--json');
+      if (md && json) throw new Error('Choose --md or --json.');
+      rejectUnknownFlags();
+      const { watchFactory, watchMarkdown } = await import('./commands/factory-watch.js');
+      const event = await watchFactory({ list: listPath, condition, timeout, interval, code });
+      const { exit, ...output } = event;
+      process.exitCode = exit;
+      process.stdout.write(json ? `${JSON.stringify(output, null, 2)}\n` : watchMarkdown(event));
+      return;
+    }
     const showAllHistory = hasFlag(argv, '--history');
     rejectUnknownFlags();
     const { runWatch } = await import('./watch.js');

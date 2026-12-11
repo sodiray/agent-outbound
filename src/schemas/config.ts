@@ -2366,7 +2366,12 @@ export const ConfigSchema = z.object({
   factory_run: z.object({
     slice_rows: z.number().int().positive().max(1000).default(25),
     source_max_usd: z.number().finite().nonnegative(),
-    row_max_usd: z.number().finite().nonnegative(),
+    row_max_usd: z.number().finite().nonnegative().optional(),
+    default_row_estimate_usd: z.number().finite().nonnegative().optional(),
+    cost_history: z.record(z.object({
+      history_step_ids: z.array(z.string().trim().min(1)).optional(),
+      ledger_label_prefixes: z.array(z.string().trim().min(1)).optional(),
+    }).strict()).optional(),
     daily_share_usd: z.number().finite().nonnegative().optional(),
     wallets: z.array(z.string().trim().min(1)).min(1),
     wallet_max_age_minutes: z.number().positive().default(60),
@@ -2375,6 +2380,7 @@ export const ConfigSchema = z.object({
   }).strict().optional(),
   extends: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/).optional(),
   justify: z.record(z.string().trim().min(1)).optional(),
+  lineage_prompt_from: z.record(z.string().trim().min(1)).optional(),
   canary: z.object({
     confidence: z.number().int().min(0).max(10).default(0),
     batch_size: z.number().int().positive().default(5),
