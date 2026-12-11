@@ -253,12 +253,12 @@ stop, and an idle lane returns its latest recorded stop immediately.
 With no recorded stop, the watch waits for the first one. `refusal`
 reads persisted and preflight journal refusals since the active run's
 start, or since arm time for an idle lane. `--since` supplies an ISO
-timestamp or a duration such as `1h` for `refusal` and `any`. `any`
-names the earliest eligible current event, falling back to the latest
-recorded run stop when idle. Its refusal branch looks only for lane-wide
-refusals and systemic tool stops at or after arm time by default. An
-explicit `--since` extends that time window. The dedicated `refusal`
-condition can still display individual row deferrals. Timeout returns the board with exit 2.
+timestamp or a duration such as `1h` for `refusal` and `any`. By default,
+`any` wakes on the earliest eligible event at or after arm time across
+canary creation, andon entry, stall onset, run stop and refusal. Its refusal
+branch includes lane-wide refusals and systemic tool stops. An explicit
+`--since` changes the cutoff for all five classes. The dedicated
+`refusal` condition can still display individual row deferrals. Timeout returns the board with exit 2.
 For a refusal, watch prints the same grouped rows as status for its
 matching code and time window. JSON also carries the triggering event.
 

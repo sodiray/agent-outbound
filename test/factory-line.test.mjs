@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { estimateFactorySlice, factorySliceSpend } from '../dist/commands/factory-budget.js';
 import { classifyToolFailure } from '../dist/orchestrator/pipeline/factory-tool-errors.js';
+import { watchFactory } from '../dist/commands/factory-watch.js';
 import { readWalletObservations, refreshWalletObservations } from '../dist/commands/factory-observations.js';
 import { withFactoryQueue } from '../dist/orchestrator/runtime/factory-queue.js';
 import assert from 'node:assert/strict';
@@ -216,7 +217,7 @@ test('blocking watch sees a batch formed after start, immediately sees an open b
   assert.equal(event.condition, 'next-canary');
   assert.equal(event.result.members.length, 5);
   assert.ok(event.result.evidence.length >= 5);
-  const immediate = command(list, 'watch', list, 'any', '--timeout', '10ms', '--json');
+  const immediate = command(list, 'watch', list, 'next-canary', '--timeout', '10ms', '--json');
   assert.equal(immediate.status, 0, immediate.stderr);
   assert.deepEqual(JSON.parse(immediate.stdout).result, event.result);
   const timeout = command(list, 'watch', list, 'stall', '--timeout', '30ms', '--interval', '10ms', '--md');
@@ -330,10 +331,44 @@ test('blocking watch returns a new journal refusal and the final active-run slic
   assert.equal((await refusal).result.refusal.detail,'new refusal');
   assert.equal((await run).result.final_slice.line,'Slice 2: 23/50 ready');
   assert.equal((await run).result.run.reason,'budget_preflight');
-  const late = command(list, 'watch', list, 'any', '--timeout', '20ms', '--json');
+  const idleAny = command(list, 'watch', list, 'any', '--timeout', '20ms', '--json');
+  assert.equal(idleAny.status, 2, idleAny.stderr + idleAny.stdout);
+  const late = command(list, 'watch', list, 'run-end', '--timeout', '20ms', '--json');
   assert.equal(late.status, 0, late.stderr + late.stdout);
   assert.equal(JSON.parse(late.stdout).result.run.at, endedAt);
   assert.equal(JSON.parse(late.stdout).result.run.run_id, 'abc123');
+});
+
+test('watch any applies one cutoff to every event class and old canaries cannot mask new ones', async (t) => {
+  const older = new Date(Date.now() - 21 * 60_000).toISOString();
+  const olderStop = { event:'stop', at:older, reason:'no_candidates', exit:0 };
+  const report = (list, since = '') => watchFactory({ list, condition:'any', since, timeout:'25ms', interval:'10ms', code:'' });
+  const addBatch = (list, seq, at, verdict = null) => {
+    const db = openListDb({ listDir:list, readonly:false });
+    try {
+      ensureFactorySchema(db);
+      db.prepare(`INSERT INTO canary_batches(lane,seq,config_sha,created_at,size,through_transition,pass_floor,verdict,reviewed_at)
+        VALUES ('fixture',?,'fixture',?,1,?,0.8,?,?)`).run(seq,at,seq,verdict,verdict ? at : null);
+    } finally { db.close(); }
+  };
+  const inactive = fixture(t,[],[]);
+  writeFileSync(join(inactive,'.outbound/logs/factory-run-90c180d3.jsonl'), JSON.stringify(olderStop)+'\n');
+  const canary = fixture(t,[],[]);
+  addBatch(canary,1,older);
+  const andon = fixture(t,[],[]);
+  addBatch(andon,1,older,'fail');
+  addBatch(andon,2,older,'fail');
+  const stall = fixture(t,[{kind:'review',id:'strict_email_gate'}],sample(1));
+  await runPipelineDataflow({listDir:stall,clock:older});
+  writeFileSync(join(stall,'.outbound/factory-run-active.json'),JSON.stringify({pid:process.pid,started_at:older}));
+  for (const [list,type] of [[inactive,'run-end'],[canary,'next-canary'],[andon,'andon'],[stall,'stall']]) {
+    assert.equal((await report(list)).exit,2,type);
+    assert.equal((await report(list,'1h')).condition,type);
+  }
+  const watch = watchFactory({ list:canary, condition:'any', timeout:'1s',interval:'10ms',code:'' });
+  await sleep(30);
+  addBatch(canary,2,new Date().toISOString());
+  assert.equal((await watch).result.batch.seq,2);
 });
 
 test('watch any skips row deferrals and stale refusals, while explicit watches can read them', async (t) => {

@@ -71,14 +71,15 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
   if (since && !want('refusal')) throw new Error('Use --since with refusal or any.');
   const window = factoryRunWindow(listDir, armed);
   const active = window?.ended === null ? window : null;
-  const refusalSince = since
+  const cutoff = since
     ? (/^\d{4}-\d{2}-\d{2}T/.test(since) ? Date.parse(since) : armed - measure(since, 1000))
     : condition === 'any' ? armed : active?.started ?? armed;
-  if (!Number.isFinite(refusalSince)) throw new Error('Invalid --since. Use an ISO timestamp or a duration such as 1h.');
+  if (!Number.isFinite(cutoff)) throw new Error('Invalid --since. Use an ISO timestamp or a duration such as 1h.');
   const eligibleCodes = [...refusalCodes, 'tool_error'].filter((key) =>
     (!code || code === key) && (condition !== 'any' || isLaneRefusal(key) || key === 'tool_error'));
   const acceptsRefusal = (key: string) => eligibleCodes.some((entry) => entry === key);
-  const refusalSinceIso = new Date(refusalSince).toISOString();
+  const sinceIso = new Date(cutoff).toISOString();
+  const anySince = condition === 'any' ? sinceIso : null;
   const board = (flags: string[]) => statusCommand({ list: listDir, all: false, flags, asOf: '', since: '1h', stage: '' }).sections;
   const attempt = (): Hit | undefined => {
     const db = new Database(getDbPath(listDir), { readonly: true, fileMustExist: true, timeout: 50 });
@@ -86,7 +87,9 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
       const hits: Hit[] = [];
       if (hasFactoryTable(db, 'canary_batches')) {
         if (want('next-canary')) {
-          const batch = db.prepare('SELECT seq,created_at FROM canary_batches WHERE verdict IS NULL ORDER BY seq LIMIT 1').get() as { seq: number; created_at: string } | undefined;
+          const batch = db.prepare(`SELECT seq,created_at FROM canary_batches WHERE verdict IS NULL
+            AND (? IS NULL OR julianday(created_at)>=julianday(?)) ORDER BY seq LIMIT 1`)
+            .get(anySince, anySince) as { seq: number; created_at: string } | undefined;
           if (batch) hits.push({ condition: 'next-canary', at: batch.created_at, result: canaryShow(listDir, batch.seq) as Hit['result'] });
         }
         if (want('andon')) {
@@ -106,28 +109,31 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
       }
       if (want('refusal') && eligibleCodes.length && hasFactoryTable(db, 'refusals')) {
         const refusal = db.prepare(`SELECT * FROM refusals WHERE julianday(occurred_at)>=julianday(?) AND code IN (${eligibleCodes.map(() => '?').join(',')}) ORDER BY julianday(occurred_at),id LIMIT 1`)
-          .get(refusalSinceIso, ...eligibleCodes) as Row | undefined;
+          .get(sinceIso, ...eligibleCodes) as Row | undefined;
         if (refusal) hits.push({ condition: 'refusal', at: String(refusal.occurred_at), result: { refusal } });
       }
       if (want('refusal') && acceptsRefusal('tool_error') && hasFactoryTable(db, 'factory_tool_stops')) {
         const stop = db.prepare(`SELECT 'tool_error' AS code, step_id, count, detail, evidence, occurred_at, run_id
-          FROM factory_tool_stops WHERE julianday(occurred_at)>=julianday(?) ORDER BY julianday(occurred_at),id LIMIT 1`).get(refusalSinceIso) as Row | undefined;
+          FROM factory_tool_stops WHERE julianday(occurred_at)>=julianday(?) ORDER BY julianday(occurred_at),id LIMIT 1`).get(sinceIso) as Row | undefined;
         if (stop) {
           const { evidence, ...fields } = stop;
           hits.push({condition:'refusal',at:String(fields.occurred_at),
             result:{refusal:{...fields,...JSON.parse(String(evidence))}}});
         }
       }
-      const journal = want('run-end') || want('refusal') ? journalHits(listDir, refusalSince, want, acceptsRefusal) : [];
+      const journal = want('run-end') || want('refusal') ? journalHits(listDir, cutoff, want, acceptsRefusal) : [];
       const stops = journal.filter((hit) => hit.condition === 'run-end').sort(byTime);
       hits.push(...journal.filter((hit) => hit.condition === 'refusal'));
-      const stopped = stops.find((hit) => Date.parse(hit.at) >= (active?.started ?? armed) &&
-        (!active?.runId || hit.result.run?.run_id === active.runId));
-      if (stopped) hits.push(stopped);
-      const hit = hits.sort(byTime)[0] ?? (active ? undefined : stops.at(-1));
+      if (condition === 'any') hits.push(...stops);
+      if (condition === 'run-end') {
+        const stopped = stops.find((hit) => Date.parse(hit.at) >= (active?.started ?? armed) &&
+          (!active?.runId || hit.result.run?.run_id === active.runId));
+        return stopped ?? (active ? undefined : stops.at(-1));
+      }
+      const hit = hits.filter(({ at }) => condition !== 'any' || Date.parse(at) >= cutoff).sort(byTime)[0];
       if (hit?.condition !== 'refusal') return hit;
       const refusal = hit.result.refusal as Row;
-      const grouped = readFactoryRefusals(db, refusalSinceIso, new Date().toISOString())
+      const grouped = readFactoryRefusals(db, sinceIso, new Date().toISOString())
         .filter((row) => row.code === refusal.code && (!row.step_id || !refusal.step_id || row.step_id === refusal.step_id));
       return { ...hit, result: { refusal, refusals: grouped.length ? grouped : [
         { code: refusal.code, count: refusal.count ?? 1, detail: refusal.detail },
