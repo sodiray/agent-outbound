@@ -279,3 +279,11 @@ The values are stored as authored. Name processing is left to the pipeline autho
 `value_field` is supported by `contains`, `eq`, `neq`, `gt`, `gte`, `lt`, and `lte`. The referenced field must be declared in the step's inputs and must be supplied by a source or a pipeline producer; an unresolved reference is a validation error. A missing, null, or blank referenced value fails the condition rather than comparing as an empty string.
 
 Literal `value` is never interpolated. For example, `value: "{other_field}"` remains exactly that literal value; use `value_field: other_field` for a field comparison.
+
+## Factory-line configuration
+
+`extends: <lane>` declares the template lineage. Config validation lists differences in gates, conditions and role lists, and requires a justification for each divergence. A gate reading a field from a conditionally skipped producer receives a warning when the gate does not share that condition. Gates retain the full filter language.
+
+`expect: {pass_rate: [lo, hi]}` defines a yield band. Template bands are inherited. Lane-specific bands use the lane's own history after 200 rows pass through the step. A yield excursion is reported as a flag.
+
+Operational denials map to distinct refusal codes for spend caps, wallet floors, provider rate limits, pending and expired Monid acknowledgments, review holds and lock waits. See [flow and refusals](flow-and-refusals.md).

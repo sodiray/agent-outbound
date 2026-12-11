@@ -140,3 +140,7 @@ The operator never has to know the commands. They get the safety by default beca
 - **Not a replacement for the audit log.** Suppression changes, opt-outs, forget operations all write to the append-only compliance log regardless of snapshots. See [Compliance](./compliance.md).
 - **Not a full time machine.** Snapshots are point-in-time captures the operator opts into. They're not a continuous undo history.
 - **Not a guarantee against external side effects.** Anything sent out of the tool (emails, mail, SMS, CRM writes) cannot be recalled by any command here.
+
+## Withdrawal
+
+`ao withdraw` removes eligibility from the selected records while retaining the records and their evidence. It records the causing batch and suppresses leads with a recorded send. Preview lists the exact selection. `--from-step` re-evaluates from the specified station while retaining existing upstream memoized work. Canary review is a separate judgment and leaves lead readiness alone.

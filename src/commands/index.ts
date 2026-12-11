@@ -1,3 +1,4 @@
+import { assertFactoryRunning } from './factory-line.js';
 import { copyFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import yaml from 'js-yaml';
@@ -834,6 +835,7 @@ export const removeCommand = ({ list, row = '', where = '', keepTop = 0, sortBy 
 export const pipelineCommand = async ({ list, where = '', limit = 0, pipelineName = '', dryRun = false, sample = 0, force = false, reapply = false, rerunSteps = [], concurrency = 0 }) => {
   const listDir = resolveListDir(list);
   const loaded = readConfig(listDir);
+  if (!dryRun) assertFactoryRunning(listDir, loaded.config.canary);
   assertPhaseModelReferences({ config: loaded.config, phase: 'pipeline' });
   const whereSql = String(where || '').trim();
   const whereCheck = validateWhereSql(whereSql);
@@ -1236,6 +1238,7 @@ export const pipelineReportCommand = ({ list, run = 'latest' }) => {
 export const runCommand = async ({ list, more = 0 }) => {
   const listDir = resolveListDir(list);
   const loaded = readConfig(listDir);
+  assertFactoryRunning(listDir, loaded.config.canary);
   assertPhaseModelReferences({ config: loaded.config, phase: 'source' });
   assertPhaseModelReferences({ config: loaded.config, phase: 'pipeline' });
   assertPhaseModelReferences({ config: loaded.config, phase: 'score' });

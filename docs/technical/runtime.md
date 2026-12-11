@@ -717,3 +717,9 @@ Action code is deliberately thin — the interesting logic is in the orchestrato
 At least one LLM-provider key must be set for the tool to do anything useful. A step that references a provider without a configured key fails at resolve time with a clear error ("step X uses `deepinfra/...` but DEEPINFRA_API_KEY is not set").
 
 Env files: `~/.agent-outbound/env` for global settings; `<list>/.env.local` for list-specific overrides.
+
+## Factory-line runtime
+
+`ao run` checks the lane share and wallet headroom before starting and advances bounded slices until the target, budget, stall or canary stop. It prints a status board for every slice and uses fair shared provider admission. A stage stalls when it has work waiting and sees no advancement for more than five median cycles, with a ten-minute minimum.
+
+In opted-in lanes, an empty pipeline selection or refusal produces a non-zero exit and a reason. The status command exits non-zero on a stall or two consecutive failed canaries. Other lanes retain their existing pipeline behavior. See [flow and refusals](flow-and-refusals.md).

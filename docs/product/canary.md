@@ -1,0 +1,52 @@
+# Inspect an outbound line with canary batches
+
+A list opts in through `outbound.yaml`. The defaults are shown here.
+
+```yaml
+canary:
+  confidence: 0
+  batch_size: 5
+  pass_floor: 0.8
+  first_at: 10
+```
+
+Confidence is an integer from 0 to 10. The sample fraction is
+`(10 - confidence) / 10`. Confidence 0 samples at 100% after the initial
+window. Confidence 5 samples at 50%. Confidence 10 pauses recurring
+sampling. The first batch for a configuration draws `batch_size` distinct
+records at random from its first `first_at` terminal arrivals, even at
+confidence 10. `first_at` must be at least `batch_size`.
+
+Each later batch draws the same number at random from the next
+`ceil(batch_size / fraction)` terminal arrivals. Arrivals are ordered by
+their stored terminal event. The window is consumed once, including records
+that were not drawn. Batch sequence numbers increase across the list.
+Every batch carries the configuration fingerprint under which its members
+reached terminal. Changes to `outbound.yaml`, `lane.json` or `mcp.json` start
+a separate arrival window. The same record is counted once per fingerprint.
+
+- `ao canary list LIST` shows batches, current confidence, sampling fraction,
+  the next batch's remaining arrivals and the recent verdicts.
+- `ao canary show LIST SEQ` shows member IDs, current record fields and
+  recorded pipeline evidence through each member’s terminal arrival. Use the
+  batch fingerprint to identify the
+  configuration in effect when the batch was drawn.
+- `ao canary review LIST SEQ --verdict pass|fail --note TEXT` records the
+  reviewer and a verdict. Compare the fraction of satisfactory sampled
+  records against the batch's stored `pass_floor`. A fraction equal to the
+  floor passes. For failures, use a note that describes a `one-off` or
+  a `class` of defect. Use `--reviewer NAME` to identify the operator
+  explicitly. Otherwise AO uses the local account name.
+
+Each pass raises confidence by one point and each fail lowers it by one,
+bounded to 0–10. AO applies the recorded verdicts in batch sequence. A verdict
+changes the sampling policy and its stop state. Withdrawal and lead-state
+decisions are separate actions.
+
+Two adjacent failed batches stop new `ao run` and `ao pipeline` work. A
+pending verdict between two failures leaves the decision open until that
+batch has a verdict. `ao status` exposes the stop even if its selected
+sections omit the canary table. `ao canary resume LIST --decision TEXT
+--reviewer NAME` records a named decision and acknowledges the reviewed
+sequence through that point. It retains all previous judgments and their
+effect on confidence.

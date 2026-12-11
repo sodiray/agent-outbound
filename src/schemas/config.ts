@@ -2359,6 +2359,14 @@ const ModelContextSchema = z.object({
 }).partial().default({});
 
 export const ConfigSchema = z.object({
+  canary: z.object({
+    confidence: z.number().int().min(0).max(10).default(0),
+    batch_size: z.number().int().positive().default(5),
+    pass_floor: z.number().gt(0).max(1).default(0.8),
+    first_at: z.number().int().positive().default(10),
+  }).strict().refine((policy) => policy.first_at >= policy.batch_size, {
+    message: 'first_at must be at least batch_size',
+  }).optional(),
   list: z.object({
     name: z.string().default(''),
     territory: TerritorySchema.default({}),

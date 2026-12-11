@@ -189,3 +189,10 @@ When the operator asks a question, the agent typically:
 
 The operator doesn't need to know the commands. They stay in conversation; the agent drives the tool.
 
+
+## Operating a factory-line lane
+
+- `ao status <lane>` and `ao status --all` show the stations, recent refusals, spend, stalls, and canary progress. Use section flags for focused checks and `--json` for scripts.
+- `ao canary list <lane>`, `ao canary show <lane> <seq>`, and `ao canary review <lane> <seq> --verdict pass|fail` support sampling and review. Use `--note` to describe an isolated failure or a failure class. `ao canary resume <lane> --decision "..."` records the decision to resume.
+- `ao withdraw <lane> --since-batch <seq>` changes readiness for the selected lineage. Preview with `--dry-run` and confirm changes with `--yes`.
+- `ao run <lane> --until <N> ready --budget <usd>` operates the stations within the run's bounds. The agent reads the board, inspects sampled records and handles escalations. AO advances individual records.

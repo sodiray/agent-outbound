@@ -101,3 +101,9 @@ See [Compliance](./compliance.md).
 - [Agent Contract](./agent-contract.md) — how the CLI behaves for the wrapping agent (stable outputs, errors, self-description)
 
 For implementation detail, see the sibling `/docs/technical/` folder.
+
+## Factory-line operation
+
+A lane with a `canary` block uses the factory-line contract. Pipeline steps are stations. The status board shows what is waiting, what is moving, what yield each station has, and when an operator needs to act. An operational refusal has a recorded code and detail. A business rejection remains a gate outcome.
+
+Sampled terminal records are collected into sequential canary batches. Review updates confidence and can stop the line after two consecutive failures. Withdraw is the separate operator action for changing lead readiness. [Canary inspection](canary.md) describes the configuration and review.

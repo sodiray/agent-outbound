@@ -157,6 +157,7 @@ import { listDeepInfraModels } from './orchestrator/runtime/deepinfra.js';
 import { closeMcpClient } from './orchestrator/runtime/mcp.js';
 import { startServeMode } from './serve.js';
 import { getDbPath, getServePidPath, getServePortPath, resolveListDir } from './orchestrator/runtime/paths.js';
+import { canaryCommand, fullStatusTopics, statusCommand, statusMarkdown } from './commands/factory-line.js';
 import { getEnv } from './orchestrator/runtime/env.js';
 import { AgentOutboundError, failureEnvelope, successEnvelope, toStructuredError } from './orchestrator/runtime/contract.js';
 
@@ -397,6 +398,8 @@ const printHelp = () => {
   process.stdout.write(`  remove <list> --row ROW_ID\n`);
   process.stdout.write(`  remove <list> --where SQL\n`);
   process.stdout.write(`  remove <list> --keep-top N [--sort-by COLUMN]\n`);
+  process.stdout.write(`  status <list> [--all] [--stages|--refusals|--spend|--wallets|--canary|--stalls|--yield|--full] [--stage ID] [--since 1h] [--as-of ISO] [--md|--json]\n`);
+  process.stdout.write(`  canary list|show|review|resume <list> [SEQ] [--verdict pass|fail] [--note TEXT] [--decision TEXT] [--reviewer NAME]\n`);
   process.stdout.write(`  pipeline <list> [--where SQL] [--limit N] [--dry-run] [--sample N] [--concurrency N] [--rerun-step ID]\n`);
   process.stdout.write(`  score <list> [--where SQL] [--dry-run] [--sample N] [--force]\n`);
   process.stdout.write(`  generate <list> [--where SQL] [--step ID] [--dry-run] [--sample N] [--force]\n`);
@@ -1966,6 +1969,37 @@ const run = async () => {
     return;
   }
 
+  if (command === 'status') {
+    const list = String(argv.shift() || '');
+    const all = hasFlag(argv, '--all');
+    const json = hasFlag(argv, '--json');
+    const md = hasFlag(argv, '--md');
+    if (md && json) throw new Error('Choose --md or --json.');
+    const selected = fullStatusTopics.filter((topic) => hasFlag(argv, `--${topic}`));
+    const full = hasFlag(argv, '--full');
+    const stage = consumeFlag(argv, '--stage', '');
+    const asOf = consumeFlag(argv, '--as-of', '');
+    const since = consumeFlag(argv, '--since', '1h');
+    const flags = [...(full ? fullStatusTopics : selected), ...(stage ? ['stage'] : [])];
+    rejectUnknownFlags();
+    const report = statusCommand({ list, all, flags, stage, asOf, since });
+    process.stdout.write(json ? `${JSON.stringify(report.sections, null, 2)}\n` : statusMarkdown(report.sections));
+    if (report.alerted) process.exitCode = 1;
+    return;
+  }
+
+  if (command === 'canary') {
+    const action = String(argv.shift() || '');
+    const list = String(argv.shift() || '');
+    const sequence = ['show', 'review'].includes(action) ? Number(argv.shift()) : 0;
+    const verdict = consumeFlag(argv, '--verdict', '');
+    const note = consumeFlag(argv, '--note', '');
+    const decision = consumeFlag(argv, '--decision', '');
+    const reviewer = consumeFlag(argv, '--reviewer', '');
+    out()(canaryCommand({ action, list, sequence, verdict, note, decision, reviewer }));
+    return;
+  }
+
   if (command === 'pipeline') {
     const list = String(argv.shift() || '');
     const where = consumeFlag(argv, '--where', '');
@@ -1976,16 +2010,22 @@ const run = async () => {
     const rerunSteps = consumeFlags(argv, '--rerun-step');
     const sample = toNumber(consumeFlag(argv, '--sample', '0'), 0);
     const concurrency = toNumber(consumeFlag(argv, '--concurrency', '0'), 0);
-    const delegated = await callServeAction('pipeline', {
-      list, where, limit, dryRun, sample, force, reapply, rerunSteps, concurrency,
-    }, list);
-    if (delegated) {
-      out()(delegated);
-      return;
+    const write = out();
+    const options = { list, where, limit, dryRun, sample, force, reapply, rerunSteps, concurrency };
+    const delegated = await callServeAction('pipeline', options, list);
+    const result = delegated || await pipelineCommand(options);
+    const pipeline = result.pipeline ?? result;
+    if (pipeline.factory_exit) {
+      process.exitCode = pipeline.factory_exit;
+      if (pipeline.refusals?.length) {
+        for (const { code, count, detail } of pipeline.refusals) {
+          process.stderr.write(`refused:${code} ${count}\n  ${detail}\n`);
+        }
+      } else {
+        process.stderr.write('Pipeline selected zero records.\n');
+      }
     }
-    out()(await pipelineCommand({
-      list, where, limit, dryRun, sample, force, reapply, rerunSteps, concurrency,
-    }));
+    write(result);
     return;
   }
 

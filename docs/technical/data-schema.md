@@ -332,3 +332,15 @@ Column type is derived directly from the `type` field in the output declaration:
 Values are coerced before writing: booleans become 0/1, numbers are cast, arrays and objects are JSON-serialized to TEXT. This coercion layer ensures SQLite never receives an unbindable type regardless of what the LLM returns.
 
 Dropping a column is an explicit operator action — the tool will never drop a column automatically. If a schema-level change between tool versions requires restructuring (dropping/renaming), the operator resets `.outbound/prospects.db` and re-sources the list. Release notes call this out when relevant.
+
+## Factory-line records
+
+| Table or column | Stored values |
+| --- | --- |
+| `refusals` | record_id, step_id, code, detail, occurred_at, run_id |
+| `stage_transitions` | record_id, stage, entered_at, left_at |
+| `canary_batches` | id, lane, seq, config_sha, created_at, size, verdict, note, reviewed_by, reviewed_at |
+| `canary_members` | batch_id, record_id |
+| `records.config_sha` | Configuration digest recorded at terminal entry |
+
+A stage transition with no exit timestamp is open. A refusal stores one line of detail and a closed code. The terminal digest covers the bytes of `outbound.yaml`, `lane.json`, and `mcp.json` and anchors canary review and withdrawal.

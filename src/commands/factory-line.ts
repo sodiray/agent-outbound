@@ -1,0 +1,257 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import { basename, join } from 'node:path';
+import { readConfig } from '../orchestrator/lib/config.js';
+import { flattenPipelineSteps } from '../orchestrator/lib/subpipelines.js';
+import { getDbPath, getInternalDir, resolveListDir } from '../orchestrator/runtime/paths.js';
+import { openListDb } from '../orchestrator/runtime/db.js';
+import { canaryState, canaryWindow, configDigest, ensureFactorySchema, hasFactoryTable } from '../orchestrator/pipeline/factory-line.js';
+
+type Row = Record<string, unknown>;
+type Section = { rows: Row[]; as_of: string };
+type Station = { record_id: string; stage: string; entered_at: string; left_at: string | null; outcome: string | null };
+const hour = 3_600_000;
+
+export const assertFactoryRunning = (listDir: string, policy?: Parameters<typeof canaryState>[1]) => {
+  if (!policy || !existsSync(getDbPath(listDir))) return;
+  const db = openListDb({ listDir, readonly: true });
+  try {
+    if (canaryState(db, policy, new Date().toISOString()).stopped) {
+      throw new Error('ANDON stopped: record a named decision with ao canary resume before starting new work.');
+    }
+  } finally {
+    db.close();
+  }
+};
+
+const median = (values: number[]) => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const half = Math.floor(sorted.length / 2);
+  if (!sorted.length) return null;
+  return sorted.length % 2 ? sorted[half] : (sorted[half - 1] + sorted[half]) / 2;
+};
+
+const minutes = (ms: number | null) => ms === null ? null : Math.round(ms / 6_000) / 10;
+
+const readWalletObservations = (listDir: string, asOf: string): Row[] => {
+  const path = join(getInternalDir(listDir), 'wallet-balances.json');
+  if (!existsSync(path)) return [{ state: 'unobserved', balance_usd: null }];
+  const data: unknown = JSON.parse(readFileSync(path, 'utf8'));
+  if (!Array.isArray(data)) throw new Error('wallet-balances.json must be an array of wallet observations.');
+  const latest = new Map<string, Row>();
+  for (const row of data) {
+    if (typeof row.wallet !== 'string' || typeof row.balance_usd !== 'number' || !Number.isFinite(row.balance_usd)) continue;
+    const timestamp = Date.parse(row.observed_at);
+    if (!Number.isFinite(timestamp) || timestamp > Date.parse(asOf)) continue;
+    const date = new Date(timestamp).toISOString();
+    if (String(latest.get(row.wallet)?.observed_at || '') < date) {
+      latest.set(row.wallet, { wallet: row.wallet, balance_usd: row.balance_usd, observed_at: date });
+    }
+  }
+  return latest.size ? [...latest.values()] : [{ state: 'unobserved', balance_usd: null }];
+};
+
+const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage: string, topics: string[]) => {
+  const { config, errors } = readConfig(listDir);
+  if (errors.length) throw new Error(`Invalid config: ${errors.join('; ')}`);
+  const db = openListDb({ listDir, readonly: true });
+  try {
+    const now = Date.parse(asOf);
+    const hasStations = hasFactoryTable(db, 'stage_transitions');
+    const transitions = (hasStations ? db.prepare(`
+      SELECT record_id,stage,entered_at,left_at,outcome FROM stage_transitions
+      WHERE stage!='@terminal' AND entered_at<=? ORDER BY id
+    `).all(asOf) : []) as Station[];
+    const refusals = hasFactoryTable(db, 'refusals') ? db.prepare(`
+      SELECT code,count(*) AS count FROM refusals WHERE occurred_at BETWEEN ? AND ?
+      GROUP BY code ORDER BY count DESC,code
+    `).all(cutoff, asOf) as Row[] : [];
+    const stages = [...new Map([
+      ...flattenPipelineSteps(config).map((step) => [String(step.id), [] as Station[]] as const),
+      ...transitions.map((event) => [event.stage, [] as Station[]] as const),
+    ])];
+    const byStage = new Map(stages);
+    for (const event of transitions) byStage.get(event.stage)?.push(event);
+    const stationed = [...byStage].map(([stage, entries]) => {
+      const waiting = entries.filter((event) => !event.left_at || event.left_at > asOf);
+      const advanced = entries.filter((event) => event.left_at && event.left_at <= asOf && event.outcome === 'passed');
+      const rejected = entries.filter((event) => event.left_at && event.left_at <= asOf && event.outcome === 'rejected');
+      const ages = waiting.map((event) => now - Date.parse(event.entered_at));
+      const oldest = ages.reduce((max, age) => Math.max(max, age), 0);
+      const cycle = median(advanced.map((event) => Date.parse(event.left_at) - Date.parse(event.entered_at)));
+      const last = advanced.reduce((max, event) => Math.max(max, Date.parse(event.left_at)), 0);
+      const quiet = waiting.length ? Math.min(oldest, last ? now - last : oldest) : 0;
+      const threshold = Math.max(600_000, (cycle ?? 0) * 5);
+      return {
+        stage, waiting: entries.length ? waiting.length : null, median_age_min: minutes(median(ages)),
+        oldest_age_min: waiting.length ? minutes(oldest) : null,
+        advanced_1h: advanced.filter((event) => Date.parse(event.left_at) > now - hour).length,
+        advanced: advanced.length, rejected: rejected.length,
+        yield: advanced.length + rejected.length ? advanced.length / (advanced.length + rejected.length) : null,
+        last_advanced: last ? new Date(last).toISOString() : null,
+        stall: quiet > threshold, threshold_min: minutes(threshold),
+        evidence: entries.length ? 'station_events' : 'unobserved',
+      };
+    });
+    const latestAdvance = stationed.map((stage) => stage.last_advanced).filter(Boolean).sort().at(-1);
+    const { rows: _rows, count: _count, ...canary } = config.canary
+      ? canaryWindow(db, config.canary, configDigest(listDir), asOf)
+      : { rows: [], count: null, enabled: false, stopped: false };
+    const flags = [
+      ...stationed.filter(({ stall }) => stall).map(({ stage, oldest_age_min, threshold_min }) =>
+        ({ flag: 'STALL', stage, oldest_age_min, threshold_min })),
+      ...(canary.stopped ? [{ flag: 'ANDON', stage: null }] : []),
+    ];
+    const share = config.budgets?.llm?.list_daily_usd ?? null;
+    const zone = config.operations?.timezone || 'UTC';
+    const dayFormat = new Intl.DateTimeFormat('en-CA', { timeZone: zone, dateStyle: 'short' });
+    const dayKey = (value: string) => dayFormat.format(new Date(value));
+    const day = dayKey(asOf);
+    const items = db.prepare('SELECT occurred_at,usd_cost FROM cost_events WHERE occurred_at BETWEEN ? AND ?')
+      .all(new Date(now - 48 * hour).toISOString(), asOf) as { occurred_at: string; usd_cost: number }[];
+    const reserved = db.prepare(`
+      SELECT COALESCE(SUM(reserved_usd),0) AS usd FROM cost_reservations
+      WHERE created_at<=? AND (COALESCE(settled_at,'')='' OR settled_at>?)
+      AND (COALESCE(released_at,'')='' OR released_at>?)
+    `).get(asOf, asOf, asOf) as { usd: number };
+    const spend = { day, timezone: zone, spent_usd: items.filter((item) => dayKey(item.occurred_at) === day)
+      .reduce((sum, item) => sum + item.usd_cost, 0), reserved_usd: reserved.usd, share_usd: share };
+    const details = selectedStage ? (byStage.get(selectedStage) ?? []).filter((event) => !event.left_at || event.left_at > asOf)
+      .map((event) => ({ record_id: event.record_id, entered_at: event.entered_at, age_min: minutes(now - Date.parse(event.entered_at)) })) : [];
+    const observed = (byStage.get(selectedStage)?.length ?? 0) > 0;
+    const priorSkips = selectedStage && !observed ? db.prepare(`
+      SELECT reason,COUNT(*) AS records,MIN(occurred_at) AS earliest_latest_observation
+      FROM (
+        SELECT reason,occurred_at,ROW_NUMBER() OVER (
+          PARTITION BY record_id ORDER BY occurred_at DESC,rowid DESC
+        ) AS position
+        FROM pipeline_events WHERE step_id=? AND occurred_at<=?
+      ) WHERE position=1 AND reason GLOB 'skipped:unresolved_dependencies:*' GROUP BY reason
+    `).all(selectedStage, asOf) as Row[] : [];
+    const stageRefusals = selectedStage && hasFactoryTable(db, 'refusals') ? db.prepare(`
+      SELECT record_id,code,detail,occurred_at FROM refusals WHERE step_id=? AND occurred_at<=?
+      ORDER BY occurred_at DESC,id DESC LIMIT 10
+    `).all(selectedStage, asOf) as Row[] : [];
+    const available: Record<string, Row[]> = {
+      stages: stationed.map(({ stage, waiting, median_age_min, oldest_age_min, advanced_1h, yield: passRate, evidence }) =>
+        ({ stage, waiting, median_age_min, oldest_age_min, advanced_1h, yield: passRate, evidence })),
+      refusals,
+      spend: [spend],
+      canary: [canary],
+      stalls: [...flags, { flag: 'FLOW', last_advanced: latestAdvance ?? null, since_advanced_min: latestAdvance ? minutes(now - Date.parse(latestAdvance)) : null }],
+      yield: stationed.map(({ stage, advanced, rejected, yield: passRate }) => ({ stage, advanced, rejected, yield: passRate })),
+      stage: [{ stage: selectedStage, waiting: observed ? details.length : null, evidence: observed ? 'station_events' : 'unobserved' }, ...details, ...stageRefusals, ...priorSkips],
+      summary: [{ refusals: refusals.reduce((sum, item) => sum + Number(item.count), 0), ...spend }],
+    };
+    if (topics.includes('wallets')) available.wallets = readWalletObservations(listDir, asOf);
+    return { available, alerted: flags.length > 0 };
+  } finally {
+    db.close();
+  }
+};
+
+const defaultTopics = ['stages', 'summary', 'stalls', 'canary'];
+export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield'];
+
+export const statusCommand = ({ list, all, flags, asOf, since, stage }: {
+  list: string; all: boolean; flags: string[]; asOf: string; since: string; stage: string;
+}) => {
+  const timestamp = asOf ? Date.parse(asOf) : Date.now();
+  if (!Number.isFinite(timestamp)) throw new Error('Invalid --as-of timestamp.');
+  const stamp = new Date(timestamp).toISOString();
+  const interval = /^(\d+)(m|h|d)$/.exec(since);
+  if (!interval || Number(interval[1]) < 1) throw new Error('Use --since with a duration such as 30m, 1h or 1d.');
+  const cutoff = new Date(timestamp - Number(interval[1]) * ({ m: 60_000, h: hour, d: 24 * hour })[interval[2]]).toISOString();
+  const parent = resolveListDir(list || '.');
+  const directories = all ? readdirSync(parent, { withFileTypes: true }).filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map((entry) => join(parent, entry.name)).filter((dir) => existsSync(getDbPath(dir))) : [resolveListDir(list)];
+  if (!directories.length) throw new Error('No list databases found in the selected directory.');
+  const topics = flags.length ? [...new Set(flags)] : defaultTopics;
+  const reports = directories.map((directory) => ({ lane: basename(directory), ...statusLane(directory, stamp, cutoff, stage, topics) }));
+  const sections = Object.fromEntries(topics.map((topic) => [topic, {
+    rows: reports.flatMap(({ lane, available }) => {
+      const rows = available[topic] ?? [];
+      return all ? (rows.length ? rows : [{ count: 0 }]).map((row) => ({ lane, ...row })) : rows;
+    }),
+    as_of: stamp,
+  }]));
+  return { sections, alerted: reports.some((report) => report.alerted) };
+};
+
+const cell = (value: unknown) => value === null || value === undefined ? '—' :
+  (Array.isArray(value) ? value.join(', ') : String(value)).replaceAll('|', '\\|').replace(/[\r\n]+/g, ' ');
+export const statusMarkdown = (sections: Record<string, Section>) => Object.entries(sections).map(([topic, section]) => {
+  const cols = [...new Set(section.rows.flatMap(Object.keys))];
+  const rows = cols.length ? section.rows : [{ result: 'none' }];
+  const headers = cols.length ? cols : ['result'];
+  const table = (values: unknown[]) => `| ${values.map(cell).join(' | ')} |`;
+  return [
+    `## ${topic}`, '', table(headers), table(headers.map(() => '---')),
+    ...rows.map((row) => table(headers.map((key) => row[key]))), '', `As of ${section.as_of}`, '',
+  ].join('\n');
+}).join('\n');
+
+export const canaryCommand = ({ action, list, sequence, verdict, note, decision, reviewer }: {
+  action: string; list: string; sequence: number; verdict: string; note: string; decision: string; reviewer: string;
+}) => {
+  if (!['list', 'show', 'review', 'resume'].includes(action)) throw new Error('Use canary list, show, review, or resume.');
+  if (['show', 'review'].includes(action) && (!Number.isSafeInteger(sequence) || sequence < 1)) {
+    throw new Error('A positive canary batch sequence is required.');
+  }
+  const listDir = resolveListDir(list);
+  const { config, errors } = readConfig(listDir);
+  if (errors.length) throw new Error(`Invalid config: ${errors.join('; ')}`);
+  if (!config.canary) throw new Error('This list has no canary policy.');
+  const db = openListDb({ listDir, readonly: action === 'list' || action === 'show' });
+  const now = new Date().toISOString();
+  const actor = reviewer.trim() || userInfo().username;
+  try {
+    if (action === 'list') {
+      const batches = hasFactoryTable(db, 'canary_batches') ? db.prepare('SELECT * FROM canary_batches ORDER BY seq').all() : [];
+      const { rows: _rows, count: _count, ...state } = canaryWindow(db, config.canary, configDigest(listDir), now);
+      return { batches, ...state };
+    }
+    if (action === 'show') {
+      if (!hasFactoryTable(db, 'canary_batches')) throw new Error(`No canary batch ${sequence}.`);
+      const batch = db.prepare('SELECT * FROM canary_batches WHERE seq=?').get(sequence) as { id: number } | undefined;
+      if (!batch) throw new Error(`No canary batch ${sequence}.`);
+      const members = db.prepare(`
+        SELECT m.record_id,r.business_name,r.domain,r.website,r.contact_name,r.contact_title,
+          r.contact_email,r.email_verification_status,r.sequence_name,r.sequence_status,
+          r.disqualified_gate,r.disqualify_reason,r.suppressed,r.config_sha
+        FROM canary_members m LEFT JOIN records r ON r._row_id=m.record_id
+        WHERE m.batch_id=? ORDER BY m.record_id
+      `).all(batch.id);
+      const evidence = db.prepare(`
+        SELECT e.record_id,e.step_id,e.kind,e.passed,e.reason,e.occurred_at FROM pipeline_events e
+        JOIN canary_members m ON m.record_id=e.record_id
+        JOIN canary_batches b ON b.id=m.batch_id
+        JOIN stage_transitions t ON t.record_id=m.record_id AND t.config_sha=b.config_sha AND t.stage='@terminal'
+        WHERE m.batch_id=? AND e.occurred_at<=t.entered_at ORDER BY e.occurred_at
+      `).all(batch.id);
+      return { batch, members, evidence };
+    }
+    if (action === 'resume' && !decision.trim()) throw new Error('A named --decision is required to resume.');
+    if (action === 'review' && (!['pass', 'fail'].includes(verdict) || (verdict === 'fail' && !/\b(one-off|class)\b/i.test(note)))) {
+      throw new Error('Use --verdict pass|fail; a fail requires --note describing the one-off or class.');
+    }
+    ensureFactorySchema(db);
+    return db.transaction(() => {
+      if (action === 'resume') {
+        if (!canaryState(db, config.canary, now).stopped) throw new Error('The lane is not stopped.');
+        db.prepare(`
+          INSERT INTO canary_decisions(through_seq,decision,decided_by,decided_at)
+          SELECT COALESCE(MAX(seq),0),?,?,? FROM canary_batches WHERE reviewed_at IS NOT NULL
+        `).run(decision.trim(), actor, now);
+      } else {
+        const update = db.prepare(`
+          UPDATE canary_batches SET verdict=?,note=?,reviewed_by=?,reviewed_at=? WHERE seq=? AND verdict IS NULL
+        `).run(verdict, note.trim(), actor, now, sequence);
+        if (!update.changes) throw new Error(`Canary batch ${sequence} is missing or already reviewed.`);
+      }
+      return canaryState(db, config.canary, now);
+    }).immediate();
+  } finally {
+    db.close();
+  }
+};

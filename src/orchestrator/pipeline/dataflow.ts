@@ -1,3 +1,4 @@
+import { canaryState, configDigest, ensureFactorySchema, enterStation, leaveStation, persistRefusal, refusalCode, refusalSummary, terminalArrival } from './factory-line.js';
 import { randomUUID } from 'node:crypto';
 import { readConfig } from '../lib/config.js';
 import { validatePipelineGraph } from '../lib/pipeline-graph.js';
@@ -131,6 +132,7 @@ type DataflowCoreOptions = {
   isApplicable?: (recordState: RecordState, step: DataflowStep) => boolean;
   isDependencyResolved?: (recordState: RecordState, step: DataflowStep, dependencyId: string) => boolean;
   isTimeReady: (recordState: RecordState, step: DataflowStep) => boolean;
+  onRecordIdle?: (recordState: RecordState, reasons: { step: DataflowStep; reason: string }[]) => void;
   onStepOutcome: (recordState: RecordState, step: DataflowStep, outcome: StepExecutionOutcome) => Promise<{ record?: DataflowRecord; dropped?: boolean; resolved?: boolean; errored?: boolean; pending?: boolean }>;
   onStepNotAttempted?: (recordState: RecordState, step: DataflowStep, reason: string) => Promise<void>;
   loadStep: (step: DataflowStep, record: DataflowRecord, inFlight: () => number) => Promise<StepExecutionOutcome>;
@@ -487,6 +489,7 @@ export const runDataflowCore = async ({
   isTimeReady,
   onStepOutcome,
   onStepNotAttempted,
+  onRecordIdle,
   loadStep,
 }: DataflowCoreOptions): Promise<DataflowCoreSummary> => {
   const state: SchedulerState = {
@@ -542,17 +545,16 @@ export const runDataflowCore = async ({
       return candidate;
     });
     if (!selected) {
-      if (onStepNotAttempted) {
-        await Promise.all(steps
+      if (onStepNotAttempted || onRecordIdle) {
+        const reasons = steps
           .filter((step) => !recordState.attempted.has(step.id))
-          .map((step) => onStepNotAttempted(recordState, step, notAttemptedReason({
-            recordState,
-            step,
-            steps,
-            applicable: isApplicable,
-            isDependencyResolved,
-            isTimeReady,
-          }))));
+          .map((step) => ({ step, reason: notAttemptedReason({
+            recordState, step, steps, applicable: isApplicable, isDependencyResolved, isTimeReady,
+          }) }));
+        if (onStepNotAttempted) {
+          await Promise.all(reasons.map(({ step, reason }) => onStepNotAttempted(recordState, step, reason)));
+        }
+        onRecordIdle?.(recordState, reasons);
       }
       if (process.env.AO_DATAFLOW_DEBUG === '1') {
         const rid = getRecordRowId(recordState.record);
@@ -1067,8 +1069,16 @@ export const runPipelineDataflow = async ({
 
     const rawSteps: any[] = flattenPipelineSteps(config).filter((step) => String(step?.kind || '') !== 'on_event');
   const db = openListDb({ listDir, readonly: dryRun });
+  const factory = config.canary;
+  const digest = factory && !dryRun ? configDigest(listDir) : '';
   let runId = '';
   try {
+    if (factory && !dryRun) {
+      ensureFactorySchema(db);
+      if (canaryState(db, factory, clockIso(clock)).stopped) {
+        throw new Error('ANDON stopped: record a named decision with ao canary resume before starting new work.');
+      }
+    }
     // Keep generates required by a non-generate policy step.
     // Non-critical generate stays deferred unless AO_RUN_GENERATE=1 or run_in_pipeline.
     // Fixture mode still includes the full generate graph for deterministic dry runs.
@@ -1204,6 +1214,7 @@ export const runPipelineDataflow = async ({
           rerunSteps,
         }),
         selection,
+        ...(factory && rows.length === 0 ? { factory_exit: 1 } : {}),
       };
     }
     const overridesByRecord = overridesByRecordMap({ db });
@@ -1315,26 +1326,7 @@ export const runPipelineDataflow = async ({
       return loader;
     };
 
-    // --concurrency bounds live tool processes, not only scheduler advancers:
-    // batch flushes run concurrently, and each runs its own per-step pool, so
-    // in-flight tool calls can exceed --concurrency without this bound.
-    await withCommandProcessLimit(globalConcurrency, () => runDataflowCore({
-      records: rows,
-      steps,
-      concurrency: globalConcurrency,
-      initialResolvedByRecord: resolvedByRecord,
-      initialSkippedByRecord: skippedByRecord,
-      isApplicable: makeApplicable({ db, listDir, config, force }),
-      isDependencyResolved: makeDependencyResolved({ listDir, steps }),
-      isTimeReady: makeTimeReadiness({ db, clock, config }),
-      loadStep: async (step, record, inFlight) => {
-        emitActivity({ event: 'step_start', phase: 'pipeline', step: step.id, kind: step.kind, rows: 1 });
-        tickProgress(db, runId, { activeStep: step.id, stepIndex: step.index, stepTotal: steps.length, message: `${step.kind} · ${step.id}` });
-        const unchanged = unchangedGenerateOutcome({ db, listDir, config, step, record, force });
-        if (unchanged) return unchanged;
-        return loaderFor(step, inFlight).load(record);
-      },
-      onStepOutcome: async (recordState, step, outcome) => {
+    const persistOutcome: DataflowCoreOptions['onStepOutcome'] = async (recordState, step, outcome) => {
         const recordId = getRecordRowId(recordState.record);
         const now = clockIso(clock);
         /** Open stage review on every pipeline path that records awaiting_manual. */
@@ -1749,7 +1741,68 @@ export const runPipelineDataflow = async ({
           record: refreshRecord({ db, record: recordState.record }),
           dropped: action === 'dropped',
         };
+    };
+
+    // --concurrency bounds live tool processes, not only scheduler advancers:
+    // batch flushes run concurrently, and each runs its own per-step pool, so
+    // in-flight tool calls can exceed --concurrency without this bound.
+    await withCommandProcessLimit(globalConcurrency, () => runDataflowCore({
+      records: rows,
+      steps,
+      concurrency: globalConcurrency,
+      initialResolvedByRecord: resolvedByRecord,
+      initialSkippedByRecord: skippedByRecord,
+      isApplicable: makeApplicable({ db, listDir, config, force }),
+      isDependencyResolved: makeDependencyResolved({ listDir, steps }),
+      isTimeReady: makeTimeReadiness({ db, clock, config }),
+      loadStep: async (step, record, inFlight) => {
+        if (factory) enterStation(db, getRecordRowId(record), step.id, clockIso(clock), digest);
+        emitActivity({ event: 'step_start', phase: 'pipeline', step: step.id, kind: step.kind, rows: 1 });
+        tickProgress(db, runId, { activeStep: step.id, stepIndex: step.index, stepTotal: steps.length, message: `${step.kind} · ${step.id}` });
+        const unchanged = unchangedGenerateOutcome({ db, listDir, config, step, record, force });
+        if (unchanged) return unchanged;
+        return loaderFor(step, inFlight).load(record);
       },
+      onStepOutcome: async (recordState, step, outcome) => {
+        if (!factory) return persistOutcome(recordState, step, outcome);
+        const recordId = getRecordRowId(recordState.record);
+        const now = clockIso(clock);
+        const reason = String(outcome.reason || '');
+        const mayRefuse = outcome.errored || (!step.dropGate && (!outcome.passed || outcome.executed === false));
+        const denial = mayRefuse ? refusalCode(reason) : undefined;
+        if (denial && denial !== 'review_hold') {
+          persistRefusal(db, recordId, step.id, denial, reason, now, runId);
+          summary.errors.push({ step: step.id, record_id: recordId, error: reason, refusal: denial });
+          return { record: refreshRecord({ db, record: recordState.record }), resolved: false, errored: true };
+        }
+        const persisted = await persistOutcome(recordState, step, outcome);
+        if (denial === 'review_hold' || outcome.parked ||
+            ((step.kind === 'review' || step.kind === 'manual_task') && persisted.resolved === false && !persisted.errored)) {
+          persistRefusal(db, recordId, step.id, 'review_hold', reason || 'awaiting_review', now, runId);
+        }
+        if (persisted.dropped || (persisted.resolved !== false && !persisted.errored && !persisted.pending)) {
+          const stationOutcome = persisted.dropped ? 'rejected'
+            : outcome.executed === false || isSkippedWhenOutcome(outcome) ? 'skipped'
+              : outcome.passed ? 'passed' : 'rejected';
+          leaveStation(db, recordId, step.id, clockIso(clock), stationOutcome);
+        }
+        return persisted;
+      },
+      onRecordIdle: factory ? (recordState, reasons) => {
+        if (recordState.status.dropped) return;
+        const recordId = getRecordRowId(recordState.record);
+        if (recordState.pending.size || recordState.errored.size) return;
+        const waiting = reasons.find(({ reason }) => reason === 'skipped:not_time_ready' || reason === 'skipped:not_scheduled');
+        const unresolved = reasons.some(({ reason }) => !['skipped:already_resolved', 'skipped:not_applicable'].includes(reason));
+        if (waiting) enterStation(db, recordId, waiting.step.id, clockIso(clock), digest);
+        if (steps.length && !unresolved && steps.every((step) => recordState.resolved.has(step.id)
+          || reasons.some(({ step: other, reason }) => other.id === step.id && reason === 'skipped:not_applicable'))) {
+          const inPlay = db.prepare(`
+            SELECT 1 FROM records WHERE _row_id=? AND ${inPlayWhere()} AND sequence_status!='opted_out'
+          `).get(recordId);
+          if (inPlay && recordState.resolved.size) terminalArrival(db, listDir, recordId, factory, digest, clockIso(clock));
+        }
+      } : undefined,
       onStepNotAttempted: async (recordState, step, reason) => {
         const recordId = getRecordRowId(recordState.record);
         const deferred = step.kind === 'action' && reason === 'skipped:not_time_ready' && Boolean(db.prepare(`
@@ -1822,11 +1875,13 @@ export const runPipelineDataflow = async ({
     //   errored > 0              → error (needs attention; operator error surface still works)
     //   errored = 0, awaiting > 0 → incomplete (review gate; not a failure)
     //   both zero                → done
+    const refusals = factory ? refusalSummary(db, runId) : [];
+    const factoryExit = Boolean(factory && (refusals.length || rows.length === 0));
     endRun(db, runId, {
-      status: pipelineRunTerminalStatus(summary),
+      status: factoryExit ? 'error' : pipelineRunTerminalStatus(summary),
       message: pipelineRunTerminalMessage(summary),
     });
-    return summary;
+    return factory ? { ...summary, refusals, factory_exit: factoryExit ? 1 : 0 } : summary;
   } catch (error) {
     // Process-level failure: mark the run terminal so it does not stick as running.
     if (runId) {
