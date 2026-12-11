@@ -832,10 +832,11 @@ test('bounded where selects only the existing cohort, with no sourcing or histor
   writeFileSync(join(list,'.outbound/wallet-balances.json'),JSON.stringify([
     { wallet:'local', balance_usd:1, observed_at:new Date().toISOString() },
   ]));
-  inspect(list,(db) => {
+  const db = openListDb({ listDir: list, readonly: false });
+  try {
     ensureFactorySchema(db);
     terminalArrival(db,list,old[0]._row_id,policy,'old-config','2026-01-01T00:00:00.000Z');
-  });
+  } finally { db.close(); }
   const park = command(list,'override','drop',list,recent[2]._row_id,'--reason','parked cohort row');
   assert.equal(park.status,0,park.stdout+park.stderr);
   const args = ['run',list,'--until','50','ready','--budget','.10','--max-rows','3','--where'];
