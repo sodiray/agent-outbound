@@ -67,32 +67,54 @@ the requested cutoff. `--all` discovers immediate list directories below
 the given directory, or the current directory, and emits one table per
 topic with a lane column.
 
-The usual board shows stations, a spend/refusal summary, flow and stop
-flags, and the canary state. Topic flags combine, and `--full` selects all
-the standard topics.
+The default board is a compact table with one line per configured station
+showing waiting count and oldest age, followed by refusal total, spend,
+flow/stop flags and canary state. Use `--stages` for the full station table.
+Topic flags combine, and `--full` selects all the standard topics.
 
 | Flag | Observation |
 | --- | --- |
-| `--stages` | Waiting count, median and oldest age, advances in the last hour, observed yield |
-| `--stage ID` | Exact waiting IDs and ages plus the station's ten most recent refusals |
+| `--stages` | Waiting count, median and oldest age, advances in the last hour, yield and evidence provenance |
+| `--stage ID` | Station totals, waiting IDs with entry times and evidence, and its ten most recent refusals |
 | `--refusals` | Counts by code, over `--since 1h` by default; accepts minutes, hours or days |
-| `--spend` | Stored costs today, open reservations, configured AO list LLM share where available |
+| `--spend` | Stored costs today, open reservations, agency ledger share when enabled |
 | `--wallets` | Local timestamped wallet observations, or unobserved |
 | `--canary` | Confidence, sample fraction, next batch distance, recent judgments and stop state |
 | `--stalls` | Stall and andon flags and elapsed time since the last advancement |
 | `--yield` | Station passes, rejects and pass fraction since observation began |
 
-Wallet snapshots, when supplied, are a local `.outbound/wallet-balances.json`
-array of `{wallet, balance_usd, observed_at}` objects. AO displays the most
-recent observation for each wallet at the cutoff. It makes zero provider
-requests. A pipeline log saying a downstream step was skipped does not
-establish a station entry. Historical times before station instrumentation
-remain unobserved. A station detail may list the latest historical
-unresolved-dependency observations separately from measured waiting.
+When `AGENCY_SPEND_LEDGER=1`, the board reads the lane share and IANA
+timezone from `shared/spend-caps.json` beside the agency's `lanes` directory.
+The timezone defines the day for the local AO cost total. A missing or
+disabled ledger share is shown as `—`. Wallet observations, when supplied,
+come from the latest eligible entry for each wallet in the local
+`.outbound/wallet-balances.json` array of
+`{wallet, balance_usd, observed_at}` objects.
+
+Each record contributes observed station transitions once it has one at
+or before the cutoff. For other records, the board derives the latest
+substantive pass, reject or parked visit per configured step from
+`pipeline_events` at or before the cutoff. Explicit drop timestamps in
+`records.disqualified_gate` and `records.disqualified_at` identify terminal
+rejections. When no substantive event exists for a step, an applicable
+`records.<step>__status` supplies a pass or hold if the record update
+timestamp is at or before the cutoff. This uses the update timestamp as
+the fallback entry time.
+
+The derived waiting station is the furthest configured step passed or
+parked. The latest substantive event there supplies the entry time.
+A terminal pass or drop, suppression or opt-out does not count as waiting.
+A downstream dependency skip is evidence that a station did not run and
+does not establish an entry. The full tables label evidence as `observed`,
+`derived`, `mixed` when both contribute, or `unobserved` where neither
+exists. Individual waiting rows identify their own provenance.
+Counts, ages, advances and yield combine both sources. Derived point
+events lack cycle duration, so only observed intervals contribute to the
+median pass cycle used by the stall threshold. All reads are local.
 
 A station with waiting records raises `STALL` when both the oldest wait
-and the period since its last observed pass exceed five times its median
+and the period since its last measured or derived pass exceed five times its median
 completed pass cycle, with a ten-minute minimum. When the station has
-no observed pass, AO measures from the oldest waiting entry and uses the
+no pass, AO measures from the oldest waiting entry and uses the
 ten-minute floor. `ao status` exits nonzero for a stall or an andon stop,
 including when the requested sections omit those flags.

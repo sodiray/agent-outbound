@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { runPipelineDataflow } from '../dist/orchestrator/pipeline/dataflow.js';
-import { configDigest, refusalCode } from '../dist/orchestrator/pipeline/factory-line.js';
+import { configDigest, ensureFactorySchema, refusalCode } from '../dist/orchestrator/pipeline/factory-line.js';
 import { ensureRecordColumns, openListDb, upsertRecord } from '../dist/orchestrator/runtime/db.js';
 
 const cli = new URL('../dist/cli.js', import.meta.url).pathname;
@@ -102,9 +102,77 @@ test('phase 2 observes an eight-hour stall at the recorded station and all statu
   assert.equal(sections.stalls.rows[0].flag, 'STALL');
   assert.equal(sections.stages.as_of, '2026-12-10T19:00:00.000Z');
   const markdown = command(list, ...args, '--md');
-  assert.match(markdown.stdout, /^## stages\n/m);
-  assert.match(markdown.stdout, /\| STALL \| strict_email_gate \|/);
+  assert.match(markdown.stdout, /^## summary\n/m);
+  assert.match(markdown.stdout, /\| Flow \| STALL strict_email_gate/);
+  assert.doesNotMatch(markdown.stdout, /median_age_min|^## stages/m);
+  assert.equal(sections.stages.rows[0].evidence, 'observed');
   assert.equal(JSON.parse(command(list, ...args, '--stage', 'strict_email_gate', '--json').stdout).stage.rows.length, 61);
+});
+
+test('historical status counts real passes and parks, with observation priority and as-of fences', (t) => {
+  const steps = [
+    { kind: 'filter', id: 'gate', type: 'field_check', on_fail: 'drop', conditions: [] },
+    { kind: 'review', id: 'review' },
+  ];
+  const list = fixture(t, steps, ['waiting', 'drop', 'skip', 'new', 'projection', 'observed'].map((_row_id) => ({ _row_id })));
+  const db = openListDb({ listDir: list, readonly: false });
+  ensureFactorySchema(db);
+  ensureRecordColumns({ db, columns: ['review__status'] });
+  const event = (id, step, pass, reason, at) => db.prepare(`
+    INSERT INTO pipeline_events(event_id,record_id,step_id,kind,passed,reason,occurred_at)
+    VALUES (?,?,?,?,?,?,?)
+  `).run(`${id}-${step}-${at}`, id, step, step === 'gate' ? 'filter' : 'review', pass, reason, at);
+  const old = '2026-12-10T11:00:00.000Z';
+  event('waiting', 'gate', 1, '', '2026-12-10T18:30:00.000Z');
+  event('waiting', 'review', 0, 'awaiting_review', '2026-12-10T18:31:00.000Z');
+  event('drop', 'gate', 0, 'failed business fit', old);
+  event('drop', 'review', 0, 'skipped:record_dropped', old);
+  event('skip', 'gate', 1, '', old);
+  event('skip', 'review', 0, 'skipped:unresolved_dependencies:gate', old);
+  event('new', 'review', 0, 'awaiting_review', '2026-12-10T19:00:01.000Z');
+  event('observed', 'review', 0, 'awaiting_review', old);
+  db.prepare('UPDATE records SET updated_at=?,_updated_at=?,review__status=? WHERE _row_id=?')
+    .run(old, old, 'refused:review_hold', 'projection');
+  db.prepare('INSERT INTO stage_transitions(record_id,stage,entered_at,config_sha) VALUES (?,?,?,?)')
+    .run('observed', 'review', '2026-12-10T17:00:00.000Z', 'fixture');
+  db.close();
+
+  const args = ['status', list, '--as-of', '2026-12-10T19:00:00Z'];
+  const out = JSON.parse(command(list, ...args, '--stage', 'review', '--stages', '--json').stdout);
+  assert.equal(out.stages.rows[0].waiting, 1);
+  assert.equal(out.stages.rows[0].advanced_1h, 1);
+  assert.equal(out.stages.rows[0].yield, 2 / 3);
+  assert.equal(out.stage.rows[0].waiting, 3);
+  assert.equal(out.stage.rows[0].oldest_age_min, 480);
+  assert.equal(out.stage.rows[0].evidence, 'mixed');
+  assert.deepEqual(Object.fromEntries(out.stage.rows.slice(1).map((row) => [row.record_id, row.evidence])),
+    { observed: 'observed', waiting: 'derived', projection: 'derived' });
+});
+
+test('status uses the enabled agency share and local calendar day', (t) => {
+  const list = fixture(t, [], []);
+  mkdirSync(join(list, 'agency', 'lanes', 'copy'), { recursive: true });
+  mkdirSync(join(list, 'agency', 'shared'));
+  writeFileSync(join(list, 'agency', 'shared', 'spend-caps.json'), JSON.stringify({
+    day_cap_usd: 260, lanes: { 'factory-fixture': 30 }, timezone: 'America/Denver',
+  }));
+  const copy = join(list, 'agency', 'lanes', 'copy');
+  writeFileSync(join(copy, 'outbound.yaml'), 'list: {name: factory-fixture}\n');
+  const db = openListDb({ listDir: copy, readonly: false });
+  const cost = db.prepare("INSERT INTO cost_events(id,step_id,usd_cost,occurred_at) VALUES (?,'fixture',?,?)");
+  cost.run('prior-local-day', 9, '2026-12-10T06:59:00.000Z');
+  cost.run('current-local-day', 1, '2026-12-10T07:00:00.000Z');
+  cost.run('same-local-day-next-utc-day', 2, '2026-12-11T01:00:00.000Z');
+  db.close();
+  const spend = (enabled) => {
+    const result = spawnSync(process.execPath, [cli, 'status', copy, '--spend', '--json', '--as-of', '2026-12-11T06:00:00Z'], {
+      encoding: 'utf8', env: { ...process.env, AO_GLOBAL_ROOT: join(list, 'global'), AGENCY_SPEND_LEDGER: enabled },
+    });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    return JSON.parse(result.stdout).spend.rows[0];
+  };
+  assert.deepEqual(spend('1'), { day: '2026-12-10', timezone: 'America/Denver', spent_usd: 3, reserved_usd: 0, share_usd: 30 });
+  assert.deepEqual(spend('0'), { day: '2026-12-11', timezone: 'UTC', spent_usd: 2, reserved_usd: 0, share_usd: null });
 });
 
 test('phase 3 samples disjoint batches at 10, 15, 20, 25 and 30, then decays, raises and stops', async (t) => {

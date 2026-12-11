@@ -7,9 +7,10 @@ import { getDbPath, getInternalDir, resolveListDir } from '../orchestrator/runti
 import { openListDb } from '../orchestrator/runtime/db.js';
 import { canaryState, canaryWindow, configDigest, ensureFactorySchema, hasFactoryTable } from '../orchestrator/pipeline/factory-line.js';
 
+import { deriveStations, type Station } from './factory-history.js';
+
 type Row = Record<string, unknown>;
 type Section = { rows: Row[]; as_of: string };
-type Station = { record_id: string; stage: string; entered_at: string; left_at: string | null; outcome: string | null };
 const hour = 3_600_000;
 
 export const assertFactoryRunning = (listDir: string, policy?: Parameters<typeof canaryState>[1]) => {
@@ -51,6 +52,21 @@ const readWalletObservations = (listDir: string, asOf: string): Row[] => {
   return latest.size ? [...latest.values()] : [{ state: 'unobserved', balance_usd: null }];
 };
 
+const stationEvidence = (entries: Station[]) => {
+  const kinds = new Set(entries.map((entry) => entry.evidence));
+  return kinds.size === 2 ? 'mixed' : kinds.values().next().value ?? 'unobserved';
+};
+
+const spendPolicy = (listDir: string, lane: string, timezone?: string) => {
+  const path = join(listDir, '..', '..', 'shared', 'spend-caps.json');
+  if (process.env.AGENCY_SPEND_LEDGER !== '1' || !existsSync(path)) {
+    return { share: null, zone: timezone || 'UTC' };
+  }
+  const caps = JSON.parse(readFileSync(path, 'utf8'));
+  const share = caps?.lanes && Object.hasOwn(caps.lanes, lane) ? caps.lanes[lane] : null;
+  return { share: typeof share === 'number' && Number.isFinite(share) && share >= 0 ? share : null, zone: caps.timezone };
+};
+
 const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage: string, topics: string[]) => {
   const { config, errors } = readConfig(listDir);
   if (errors.length) throw new Error(`Invalid config: ${errors.join('; ')}`);
@@ -58,16 +74,22 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
   try {
     const now = Date.parse(asOf);
     const hasStations = hasFactoryTable(db, 'stage_transitions');
-    const transitions = (hasStations ? db.prepare(`
-      SELECT record_id,stage,entered_at,left_at,outcome FROM stage_transitions
-      WHERE stage!='@terminal' AND entered_at<=? ORDER BY id
+    const observed = (hasStations ? db.prepare(`
+      SELECT record_id,stage,entered_at,left_at,outcome,'observed' AS evidence FROM stage_transitions
+      WHERE entered_at<=? ORDER BY id
     `).all(asOf) : []) as Station[];
+    const steps = flattenPipelineSteps(config);
+    const stepIds = [...new Map(steps.map((step) => [String(step.id), { ...step, id: String(step.id) }])).values()];
+    const transitions = [
+      ...observed.filter((entry) => entry.stage !== '@terminal'),
+      ...deriveStations(db, stepIds, asOf, new Set(observed.map((entry) => entry.record_id))),
+    ];
     const refusals = hasFactoryTable(db, 'refusals') ? db.prepare(`
       SELECT code,count(*) AS count FROM refusals WHERE occurred_at BETWEEN ? AND ?
       GROUP BY code ORDER BY count DESC,code
     `).all(cutoff, asOf) as Row[] : [];
     const stages = [...new Map([
-      ...flattenPipelineSteps(config).map((step) => [String(step.id), [] as Station[]] as const),
+      ...stepIds.map((step) => [step.id, [] as Station[]] as const),
       ...transitions.map((event) => [event.stage, [] as Station[]] as const),
     ])];
     const byStage = new Map(stages);
@@ -78,7 +100,8 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       const rejected = entries.filter((event) => event.left_at && event.left_at <= asOf && event.outcome === 'rejected');
       const ages = waiting.map((event) => now - Date.parse(event.entered_at));
       const oldest = ages.reduce((max, age) => Math.max(max, age), 0);
-      const cycle = median(advanced.map((event) => Date.parse(event.left_at) - Date.parse(event.entered_at)));
+      const cycle = median(advanced.filter((event) => event.evidence === 'observed')
+        .map((event) => Date.parse(event.left_at) - Date.parse(event.entered_at)));
       const last = advanced.reduce((max, event) => Math.max(max, Date.parse(event.left_at)), 0);
       const quiet = waiting.length ? Math.min(oldest, last ? now - last : oldest) : 0;
       const threshold = Math.max(600_000, (cycle ?? 0) * 5);
@@ -90,7 +113,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         yield: advanced.length + rejected.length ? advanced.length / (advanced.length + rejected.length) : null,
         last_advanced: last ? new Date(last).toISOString() : null,
         stall: quiet > threshold, threshold_min: minutes(threshold),
-        evidence: entries.length ? 'station_events' : 'unobserved',
+        evidence: stationEvidence(entries),
       };
     });
     const latestAdvance = stationed.map((stage) => stage.last_advanced).filter(Boolean).sort().at(-1);
@@ -102,9 +125,8 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         ({ flag: 'STALL', stage, oldest_age_min, threshold_min })),
       ...(canary.stopped ? [{ flag: 'ANDON', stage: null }] : []),
     ];
-    const share = config.budgets?.llm?.list_daily_usd ?? null;
-    const zone = config.operations?.timezone || 'UTC';
-    const dayFormat = new Intl.DateTimeFormat('en-CA', { timeZone: zone, dateStyle: 'short' });
+    const { share, zone } = spendPolicy(listDir, config.list?.name || basename(listDir), config.operations?.timezone);
+    const dayFormat = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' });
     const dayKey = (value: string) => dayFormat.format(new Date(value));
     const day = dayKey(asOf);
     const items = db.prepare('SELECT occurred_at,usd_cost FROM cost_events WHERE occurred_at BETWEEN ? AND ?')
@@ -116,18 +138,11 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
     `).get(asOf, asOf, asOf) as { usd: number };
     const spend = { day, timezone: zone, spent_usd: items.filter((item) => dayKey(item.occurred_at) === day)
       .reduce((sum, item) => sum + item.usd_cost, 0), reserved_usd: reserved.usd, share_usd: share };
-    const details = selectedStage ? (byStage.get(selectedStage) ?? []).filter((event) => !event.left_at || event.left_at > asOf)
-      .map((event) => ({ record_id: event.record_id, entered_at: event.entered_at, age_min: minutes(now - Date.parse(event.entered_at)) })) : [];
-    const observed = (byStage.get(selectedStage)?.length ?? 0) > 0;
-    const priorSkips = selectedStage && !observed ? db.prepare(`
-      SELECT reason,COUNT(*) AS records,MIN(occurred_at) AS earliest_latest_observation
-      FROM (
-        SELECT reason,occurred_at,ROW_NUMBER() OVER (
-          PARTITION BY record_id ORDER BY occurred_at DESC,rowid DESC
-        ) AS position
-        FROM pipeline_events WHERE step_id=? AND occurred_at<=?
-      ) WHERE position=1 AND reason GLOB 'skipped:unresolved_dependencies:*' GROUP BY reason
-    `).all(selectedStage, asOf) as Row[] : [];
+    const stageEntries = byStage.get(selectedStage) ?? [];
+    const details = stageEntries.filter((event) => !event.left_at || event.left_at > asOf)
+      .map((event) => ({ record_id: event.record_id, entered_at: event.entered_at, age_min: minutes(now - Date.parse(event.entered_at)), evidence: event.evidence }));
+    const stageMetrics = stationed.find(({ stage }) => stage === selectedStage);
+    const refusalTotal = refusals.reduce((sum, item) => sum + Number(item.count), 0);
     const stageRefusals = selectedStage && hasFactoryTable(db, 'refusals') ? db.prepare(`
       SELECT record_id,code,detail,occurred_at FROM refusals WHERE step_id=? AND occurred_at<=?
       ORDER BY occurred_at DESC,id DESC LIMIT 10
@@ -140,8 +155,17 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       canary: [canary],
       stalls: [...flags, { flag: 'FLOW', last_advanced: latestAdvance ?? null, since_advanced_min: latestAdvance ? minutes(now - Date.parse(latestAdvance)) : null }],
       yield: stationed.map(({ stage, advanced, rejected, yield: passRate }) => ({ stage, advanced, rejected, yield: passRate })),
-      stage: [{ stage: selectedStage, waiting: observed ? details.length : null, evidence: observed ? 'station_events' : 'unobserved' }, ...details, ...stageRefusals, ...priorSkips],
-      summary: [{ refusals: refusals.reduce((sum, item) => sum + Number(item.count), 0), ...spend }],
+      stage: [stageMetrics ?? { stage: selectedStage, waiting: null, evidence: 'unobserved' }, ...details, ...stageRefusals],
+      summary: [
+        ...stationed.filter(({ stage }) => stepIds.some(({ id }) => id === stage))
+          .map(({ stage, waiting, oldest_age_min }) => ({ station: stage, waiting_or_status: waiting, oldest_min: oldest_age_min })),
+        { station: 'Refusals · spend', waiting_or_status: `${refusalTotal} · $${spend.spent_usd.toFixed(2)} / ${share === null ? '—' : `$${share.toFixed(2)}`}` },
+        { station: 'Flow', waiting_or_status: flags.length
+          ? `${flags.at(-1)?.flag === 'ANDON' ? 'ANDON' : `STALL ${flags[0]?.stage}`}${flags.length > 1 ? ` (+${flags.length - 1})` : ''}`
+          : 'clear' },
+        { station: 'Canary', waiting_or_status: 'confidence' in canary
+          ? `c${canary.confidence} · ${Math.round(canary.fraction * 100)}% · next ${canary.next_in ?? '—'}` : 'off' },
+      ],
     };
     if (topics.includes('wallets')) available.wallets = readWalletObservations(listDir, asOf);
     return { available, alerted: flags.length > 0 };
@@ -150,7 +174,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
   }
 };
 
-const defaultTopics = ['stages', 'summary', 'stalls', 'canary'];
+const defaultTopics = ['summary'];
 export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield'];
 
 export const statusCommand = ({ list, all, flags, asOf, since, stage }: {
