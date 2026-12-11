@@ -73,7 +73,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
     const cooling = new Set([...retryWindows, ...blockedOriginals]
       .map(({ record_id, step_id }) => JSON.stringify([record_id, step_id])));
     const transitions = [
-      ...observed.filter((entry) => entry.stage !== '@terminal'),
+      ...observed.filter((entry) => entry.stage !== '@terminal' && entry.stage !== '@canary_arrival'),
       ...deriveStations(db, stepIds, asOf, new Set(observed.map((entry) => entry.record_id))),
     ];
     const toolStops = hasFactoryTable(db, 'factory_tool_stops');
@@ -262,10 +262,11 @@ export const statusMarkdown = (sections: Record<string, Section>) => Object.entr
   ].join('\n');
 }).join('\n');
 
-export const canaryCommand = ({ action, list, sequence, verdict, note, decision, reviewer }: {
+export const canaryCommand = ({ action, list, sequence, verdict, note, decision, reviewer, includeVoid = false, fromSeq = 0, throughSeq = 0 }: {
   action: string; list: string; sequence: number; verdict: string; note: string; decision: string; reviewer: string;
+  includeVoid?: boolean; fromSeq?: number; throughSeq?: number;
 }) => {
-  if (!['list', 'show', 'review', 'resume'].includes(action)) throw new Error('Use canary list, show, review, or resume.');
+  if (!['list', 'show', 'review', 'resume', 'void'].includes(action)) throw new Error('Use canary list, show, review, resume, or void.');
   if (['show', 'review'].includes(action) && (!Number.isSafeInteger(sequence) || sequence < 1)) {
     throw new Error('A positive canary batch sequence is required.');
   }
@@ -278,9 +279,12 @@ export const canaryCommand = ({ action, list, sequence, verdict, note, decision,
   const actor = reviewer.trim() || userInfo().username;
   try {
     if (action === 'list') {
-      const batches = hasFactoryTable(db, 'canary_batches') ? db.prepare('SELECT * FROM canary_batches ORDER BY seq').all() : [];
+      const batches = hasFactoryTable(db, 'canary_batches')
+        ? db.prepare('SELECT * FROM canary_batches ORDER BY seq').all() as { verdict: string | null }[] : [];
+      const voided_count = batches.filter((batch) => batch.verdict === 'void').length;
+      const pending_count = batches.filter((batch) => batch.verdict === null).length;
       const { rows: _rows, count: _count, ...state } = canaryWindow(db, config.canary, configDigest(listDir), now);
-      return { batches, ...state };
+      return { batches: includeVoid ? batches : batches.filter((batch) => batch.verdict !== 'void'), voided_count, pending_count, ...state };
     }
     if (action === 'show') {
       if (!hasFactoryTable(db, 'canary_batches')) throw new Error(`No canary batch ${sequence}.`);
@@ -297,10 +301,20 @@ export const canaryCommand = ({ action, list, sequence, verdict, note, decision,
         SELECT e.record_id,e.step_id,e.kind,e.passed,e.reason,e.occurred_at FROM pipeline_events e
         JOIN canary_members m ON m.record_id=e.record_id
         JOIN canary_batches b ON b.id=m.batch_id
-        JOIN stage_transitions t ON t.record_id=m.record_id AND t.config_sha=b.config_sha AND t.stage='@terminal'
+        JOIN stage_transitions t ON t.id=(SELECT MAX(s.id) FROM stage_transitions s
+          WHERE s.record_id=m.record_id AND s.config_sha=b.config_sha AND s.id<=b.through_transition
+            AND s.stage IN ('@terminal','@canary_arrival'))
         WHERE m.batch_id=? AND e.occurred_at<=t.entered_at ORDER BY e.occurred_at
       `).all(batch.id);
       return { batch, members, evidence };
+    }
+    const first = fromSeq || sequence;
+    const last = throughSeq || first;
+    const invalidVoidRange = !Number.isSafeInteger(fromSeq) || !Number.isSafeInteger(throughSeq)
+      || fromSeq < 0 || throughSeq < 0 || Boolean(fromSeq) !== Boolean(throughSeq) || (sequence > 0 && fromSeq > 0);
+    if (action === 'void' && (invalidVoidRange || !Number.isSafeInteger(first) || !Number.isSafeInteger(last)
+      || first < 1 || last < first || !note.trim())) {
+      throw new Error('Use canary void LIST SEQ or --from-seq N --through-seq M with a note.');
     }
     if (action === 'resume' && !decision.trim()) throw new Error('A named --decision is required to resume.');
     if (action === 'review' && (!['pass', 'fail'].includes(verdict) || (verdict === 'fail' && !/\b(one-off|class)\b/i.test(note)))) {
@@ -308,11 +322,27 @@ export const canaryCommand = ({ action, list, sequence, verdict, note, decision,
     }
     ensureFactorySchema(db);
     return db.transaction(() => {
+      if (action === 'void') {
+        const batches = db.prepare('SELECT id,seq,verdict FROM canary_batches WHERE seq BETWEEN ? AND ? ORDER BY seq')
+          .all(first,last) as { id: number; seq: number; verdict: string | null }[];
+        if (batches.length !== last-first+1 || batches.some(({ verdict }) => verdict !== null)) {
+          throw new Error('Every batch in the void range must exist and be unreviewed.');
+        }
+        const members = db.prepare(`SELECT b.seq,m.record_id FROM canary_members m
+          JOIN canary_batches b ON b.id=m.batch_id WHERE b.seq BETWEEN ? AND ? ORDER BY b.seq,m.record_id`)
+          .all(first,last) as { seq: number; record_id: string }[];
+        db.prepare("UPDATE canary_batches SET verdict='void',note=?,reviewed_by=?,reviewed_at=? WHERE seq BETWEEN ? AND ?")
+          .run(note.trim(),actor,now,first,last);
+        const { rows: _rows, count: _count, ...state } = canaryWindow(db, config.canary, configDigest(listDir), now);
+        return { verdict: 'void', note: note.trim(), reviewer: actor, voided_at: now,
+          sequences: batches.map(({ seq }) => seq), released_memberships: members.length,
+          released_records: new Set(members.map(({ record_id }) => record_id)).size, members, ...state };
+      }
       if (action === 'resume') {
         if (!canaryState(db, config.canary, now).stopped) throw new Error('The lane is not stopped.');
         db.prepare(`
           INSERT INTO canary_decisions(through_seq,decision,decided_by,decided_at)
-          SELECT COALESCE(MAX(seq),0),?,?,? FROM canary_batches WHERE reviewed_at IS NOT NULL
+          SELECT COALESCE(MAX(seq),0),?,?,? FROM canary_batches WHERE reviewed_at IS NOT NULL AND verdict IN ('pass','fail')
         `).run(decision.trim(), actor, now);
       } else {
         const update = db.prepare(`

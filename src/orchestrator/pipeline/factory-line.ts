@@ -29,6 +29,18 @@ export const hasFactoryTable = (db: Db, table: string) => Boolean(
   db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table),
 );
 
+const batchColumns = `
+  id INTEGER PRIMARY KEY, lane TEXT NOT NULL, seq INTEGER NOT NULL UNIQUE,
+  config_sha TEXT NOT NULL, created_at TEXT NOT NULL, size INTEGER NOT NULL,
+  through_transition INTEGER NOT NULL, pass_floor REAL NOT NULL,
+  verdict TEXT CHECK (verdict IN ('pass','fail','void')), note TEXT,
+  reviewed_by TEXT, reviewed_at TEXT
+`;
+const memberColumns = (table: string) => `
+  batch_id INTEGER NOT NULL REFERENCES ${table}(id), record_id TEXT NOT NULL,
+  PRIMARY KEY (batch_id, record_id)
+`;
+
 export const ensureFactorySchema = (db: Db) => db.transaction(() => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS refusals (
@@ -45,23 +57,39 @@ export const ensureFactorySchema = (db: Db) => db.transaction(() => {
     CREATE INDEX IF NOT EXISTS idx_factory_station_time ON stage_transitions(entered_at);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_terminal_record ON stage_transitions(record_id,config_sha) WHERE stage='@terminal';
     CREATE INDEX IF NOT EXISTS idx_factory_terminal_order ON stage_transitions(config_sha,id) WHERE stage='@terminal';
-    CREATE TABLE IF NOT EXISTS canary_batches (
-      id INTEGER PRIMARY KEY, lane TEXT NOT NULL, seq INTEGER NOT NULL UNIQUE,
-      config_sha TEXT NOT NULL, created_at TEXT NOT NULL, size INTEGER NOT NULL,
-      through_transition INTEGER NOT NULL, pass_floor REAL NOT NULL,
-      verdict TEXT CHECK (verdict IN ('pass','fail')), note TEXT,
-      reviewed_by TEXT, reviewed_at TEXT
-    );
-    CREATE TABLE IF NOT EXISTS canary_members (
-      batch_id INTEGER NOT NULL REFERENCES canary_batches(id), record_id TEXT NOT NULL,
-      PRIMARY KEY(batch_id, record_id)
-    );
+    CREATE TABLE IF NOT EXISTS canary_batches (${batchColumns});
+    CREATE TABLE IF NOT EXISTS canary_members (${memberColumns('canary_batches')});
     CREATE TABLE IF NOT EXISTS canary_decisions (
       id INTEGER PRIMARY KEY, through_seq INTEGER NOT NULL,
       decision TEXT NOT NULL, decided_by TEXT NOT NULL, decided_at TEXT NOT NULL
     );
   `);
+  const batches = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='canary_batches'").get() as { sql: string };
+  if (!batches.sql.includes("'void'")) db.exec(`
+    CREATE TABLE canary_batches_upgrade (${batchColumns});
+    CREATE TABLE canary_members_upgrade (${memberColumns('canary_batches_upgrade')});
+    INSERT INTO canary_batches_upgrade SELECT * FROM canary_batches;
+    INSERT INTO canary_members_upgrade SELECT * FROM canary_members;
+    DROP TABLE canary_members;
+    DROP TABLE canary_batches;
+    ALTER TABLE canary_batches_upgrade RENAME TO canary_batches;
+    ALTER TABLE canary_members_upgrade RENAME TO canary_members;
+  `);
   ensureRecordColumns({ db, columns: ['config_sha'] });
+  if (!hasFactoryTable(db, 'factory_clear_state')) db.exec(`
+    CREATE TABLE factory_clear_state (record_id TEXT PRIMARY KEY, is_clear INTEGER NOT NULL CHECK(is_clear IN (0,1)));
+    INSERT INTO factory_clear_state(record_id,is_clear)
+      SELECT DISTINCT t.record_id, COALESCE(r.disqualified_gate,'')=''
+      FROM stage_transitions t JOIN records r ON r._row_id=t.record_id WHERE t.stage='@terminal';
+  `);
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS factory_rearm_after_park AFTER UPDATE OF disqualified_gate ON records
+      WHEN COALESCE(NEW.disqualified_gate,'')<>'' AND COALESCE(OLD.disqualified_gate,'')<>NEW.disqualified_gate
+      BEGIN
+        INSERT INTO factory_clear_state(record_id,is_clear) VALUES (NEW._row_id,0)
+        ON CONFLICT(record_id) DO UPDATE SET is_clear=0;
+      END;
+  `);
 }).immediate();
 
 export const configDigest = (listDir: string) => createHash('sha256').update(JSON.stringify(
@@ -105,46 +133,69 @@ export const leaveStation = (db: Db, recordId: string, stage: string, at: string
     .run(at, outcome, recordId, stage);
 };
 
-type Review = { seq: number; verdict: 'pass' | 'fail'; reviewed_at: string };
-export const canaryState = (db: Db, policy: CanaryPolicy, asOf: string) => {
-  const reviews = hasFactoryTable(db, 'canary_batches')
-    ? db.prepare('SELECT seq,verdict,reviewed_at FROM canary_batches WHERE reviewed_at<=? ORDER BY seq')
-      .all(asOf) as Review[]
-    : [];
+type Review = { seq: number; verdict: 'pass' | 'fail' | null; reviewed_at: string | null };
+const effectiveBatchHistory = (db: Db, asOf: string) => hasFactoryTable(db, 'canary_batches')
+  ? db.prepare(`
+    SELECT seq,CASE WHEN reviewed_at<=? THEN verdict END AS verdict,
+      CASE WHEN reviewed_at<=? THEN reviewed_at END AS reviewed_at
+    FROM canary_batches WHERE created_at<=? AND NOT COALESCE(verdict='void' AND reviewed_at<=?,0) ORDER BY seq
+  `).all(asOf,asOf,asOf,asOf) as Review[] : [];
+
+const failurePair = (db: Db, history: Review[], asOf: string) => {
   const decision = hasFactoryTable(db, 'canary_decisions')
     ? db.prepare('SELECT through_seq FROM canary_decisions WHERE decided_at<=? ORDER BY id DESC LIMIT 1')
       .get(asOf) as { through_seq: number } | undefined
     : undefined;
+  const recent = history.filter((row) => row.seq > (decision?.through_seq ?? 0));
+  const second = recent.findIndex((row,index) => row.verdict === 'fail' && recent[index-1]?.verdict === 'fail');
+  return second < 0 ? [] : recent.slice(second-1,second+1);
+};
+
+export const canaryFailurePair = (db: Db, asOf: string) => failurePair(db, effectiveBatchHistory(db, asOf), asOf);
+
+export const canaryState = (db: Db, policy: CanaryPolicy, asOf: string) => {
+  const history = effectiveBatchHistory(db, asOf);
+  const reviews = history.filter((row) => row.verdict !== null);
   const confidence = reviews.reduce((value, review) => Math.max(0, Math.min(10, value + (review.verdict === 'pass' ? 1 : -1))), policy.confidence ?? 0);
-  const sinceDecision = reviews.filter((review) => review.seq > (decision?.through_seq ?? 0));
-  // An unreviewed batch between two judgments is not evidence of consecutive failures.
-  const stopped = sinceDecision.some((review, index) => review.verdict === 'fail'
-    && sinceDecision[index - 1]?.verdict === 'fail' && sinceDecision[index - 1].seq + 1 === review.seq);
-  return { confidence, fraction: (10 - confidence) / 10, stopped, last_verdicts: reviews.slice(-5).map((review) => review.verdict) };
+  return { confidence, fraction: (10 - confidence) / 10, stopped: failurePair(db, history, asOf).length > 0,
+    last_verdicts: reviews.slice(-5).map((review) => review.verdict) };
 };
 
 export const canaryWindow = (db: Db, policy: CanaryPolicy, digest: string, asOf: string) => {
   const previous = hasFactoryTable(db, 'canary_batches')
-    ? db.prepare('SELECT through_transition FROM canary_batches WHERE config_sha=? AND created_at<=? ORDER BY seq DESC LIMIT 1')
-      .get(digest, asOf) as { through_transition: number } | undefined
+    ? db.prepare(`SELECT through_transition FROM canary_batches WHERE config_sha=? AND created_at<=?
+      AND NOT COALESCE(verdict='void' AND reviewed_at<=?,0) ORDER BY seq DESC LIMIT 1`)
+      .get(digest, asOf, asOf) as { through_transition: number } | undefined
     : undefined;
+  const occupied = hasFactoryTable(db, 'canary_batches')
+    ? db.prepare('SELECT MAX(through_transition) AS through_transition FROM canary_batches WHERE config_sha=? AND created_at<=?')
+      .get(digest, asOf) as { through_transition: number | null } : undefined;
   const state = canaryState(db, policy, asOf);
   const count = !previous ? policy.first_at ?? 10 : state.fraction > 0 ? Math.ceil((policy.batch_size ?? 5) / state.fraction) : null;
+  const marker = hasFactoryTable(db, 'factory_clear_state');
   const rows = hasFactoryTable(db, 'stage_transitions') ? db.prepare(`
-    SELECT id,record_id FROM stage_transitions WHERE config_sha=? AND stage='@terminal'
-      AND id>? AND entered_at<=? ORDER BY id LIMIT ?
-  `).all(digest, previous?.through_transition ?? 0, asOf, count ?? 0) as { id: number; record_id: string }[] : [];
+    SELECT MAX(t.id) AS id,t.record_id FROM stage_transitions t
+    ${marker ? 'JOIN factory_clear_state c ON c.record_id=t.record_id AND c.is_clear=1' : ''}
+    WHERE t.config_sha=? AND t.stage=? AND t.id>? AND t.entered_at<=?
+    GROUP BY t.record_id ORDER BY id LIMIT ?
+  `).all(digest, marker ? '@canary_arrival' : '@terminal', occupied?.through_transition ?? 0, asOf, count ?? 0) as { id: number; record_id: string }[] : [];
   return { ...state, rows, count, next_in: count === null ? null : count - rows.length };
 };
 
 export const terminalArrival = (db: Db, listDir: string, recordId: string, policy: CanaryPolicy, digest: string, now: string) => db.transaction(() => {
   db.prepare("UPDATE stage_transitions SET left_at=?,outcome='moved' WHERE record_id=? AND left_at IS NULL")
     .run(now, recordId);
+  const record = db.prepare("SELECT disqualified_gate FROM records WHERE _row_id=?").get(recordId) as
+    { disqualified_gate: string } | undefined;
+  if (!record || record.disqualified_gate) return;
   const existing = db.prepare("SELECT 1 FROM stage_transitions WHERE record_id=? AND stage='@terminal' AND config_sha=?").get(recordId, digest);
   db.prepare("UPDATE records SET config_sha=? WHERE _row_id=? AND COALESCE(config_sha,'')!=?").run(digest, recordId, digest);
-  if (existing) return;
-  db.prepare("INSERT INTO stage_transitions(record_id,stage,entered_at,left_at,outcome,config_sha) VALUES (?,'@terminal',?,?,'passed',?)")
-    .run(recordId, now, now, digest);
+  const insert = db.prepare("INSERT INTO stage_transitions(record_id,stage,entered_at,left_at,outcome,config_sha) VALUES (?,?,?,?,'passed',?)");
+  if (!existing) insert.run(recordId, '@terminal', now, now, digest);
+  const arrived = db.prepare(`INSERT INTO factory_clear_state(record_id,is_clear) VALUES (?,1)
+    ON CONFLICT(record_id) DO UPDATE SET is_clear=1 WHERE is_clear=0`).run(recordId);
+  if (!arrived.changes) return;
+  insert.run(recordId, '@canary_arrival', now, now, digest);
   const window = canaryWindow(db, policy, digest, now);
   if (window.next_in !== 0) return;
   const chosen = [...window.rows];

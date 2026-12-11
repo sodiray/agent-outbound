@@ -54,17 +54,21 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
   };
   const readyCount = () => read((db) => {
     if (!hasFactoryTable(db, 'stage_transitions')) return 0;
+    const cleared = hasFactoryTable(db, 'factory_clear_state')
+      ? 'AND NOT EXISTS (SELECT 1 FROM factory_clear_state c WHERE c.record_id=r._row_id AND c.is_clear=0)' : '';
     const ids = db.prepare(`
       SELECT DISTINCT r._row_id FROM stage_transitions t JOIN records r ON r._row_id=t.record_id
       WHERE t.stage='@terminal' AND t.config_sha=? AND ${inPlayWhere('r')}
         AND COALESCE(r.launched_at,'')='' AND r.sequence_status!='opted_out'
-        AND COALESCE(r.review_flagged_at,'')=''
+        AND COALESCE(r.review_flagged_at,'')='' ${cleared}
     `).all(digest) as Id[];
     return filterRecordsForCanary(ids, isolation).length;
   });
   const backlog = (attempted: Set<string>, count: number) => read((db) => {
     const terminal = hasFactoryTable(db, 'stage_transitions') ? `AND NOT EXISTS (
       SELECT 1 FROM stage_transitions t WHERE t.record_id=r._row_id AND t.stage='@terminal' AND t.config_sha=?
+        ${hasFactoryTable(db, 'factory_clear_state') ?
+          'AND NOT EXISTS (SELECT 1 FROM factory_clear_state c WHERE c.record_id=r._row_id AND c.is_clear=0)' : ''}
     )` : '';
     const fenced = hasFactoryTable(db, 'refusals') ? `AND NOT EXISTS (
       SELECT 1 FROM refusals f WHERE f.record_id=r._row_id

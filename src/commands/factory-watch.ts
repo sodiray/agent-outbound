@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { hasFactoryTable, refusalCodes } from '../orchestrator/pipeline/factory-line.js';
+import { canaryFailurePair, hasFactoryTable, refusalCodes } from '../orchestrator/pipeline/factory-line.js';
 import { getDbPath, getLogsDir, resolveListDir } from '../orchestrator/runtime/paths.js';
 import { canaryCommand, statusCommand, statusMarkdown } from './factory-line.js';
 
@@ -69,14 +69,9 @@ export const watchFactory = async ({ list, condition, timeout, interval, code }:
           if (batch) hits.push({ condition: 'next-canary', at: batch.created_at, result: canaryShow(listDir, batch.seq) as Hit['result'] });
         }
         if (want('andon')) {
-          const after = hasFactoryTable(db, 'canary_decisions')
-            ? "AND a.seq > COALESCE((SELECT through_seq FROM canary_decisions ORDER BY id DESC LIMIT 1),0)" : '';
-          const pair = db.prepare(`SELECT a.seq AS first,b.seq AS second,MAX(a.reviewed_at,b.reviewed_at) AS at
-            FROM canary_batches a JOIN canary_batches b ON b.seq=a.seq+1
-            WHERE a.verdict='fail' AND b.verdict='fail' ${after} ORDER BY at,a.seq LIMIT 1`)
-            .get() as { first: number; second: number; at: string } | undefined;
-          if (pair) hits.push({ condition: 'andon', at: pair.at, result: {
-            batches: db.prepare('SELECT * FROM canary_batches WHERE seq IN (?,?) ORDER BY seq').all(pair.first, pair.second) as Row[],
+          const pair = canaryFailurePair(db, new Date().toISOString());
+          if (pair.length) hits.push({ condition: 'andon', at: pair.map((row) => row.reviewed_at ?? '').sort().at(-1) ?? '', result: {
+            batches: db.prepare('SELECT * FROM canary_batches WHERE seq IN (?,?) ORDER BY seq').all(...pair.map(({ seq }) => seq)) as Row[],
           } });
         }
       }

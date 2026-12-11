@@ -50,3 +50,17 @@ sections omit the canary table. `ao canary resume LIST --decision TEXT
 --reviewer NAME` records a named decision and acknowledges the reviewed
 sequence through that point. It retains all previous judgments and their
 effect on confidence.
+
+## What counts as an arrival
+
+A record arrives when it first becomes cleared, or when it becomes cleared
+again after a park or withdrawal. A memoized pass, repeated qualification,
+or config change can update the evidence for a cleared row without creating
+a new arrival. This keeps the review sample about newly cleared work even
+when an operator rechecks many already-cleared rows.
+
+Voiding an unreviewed batch invalidates its allocation. Its receipt and
+members remain inspectable, and its verdict has no effect on confidence,
+andon, or lead state. A member can be sampled on a future genuine arrival.
+The default batch list shows the count of voided batches beside the active
+review queue.

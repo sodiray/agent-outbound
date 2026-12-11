@@ -52,7 +52,13 @@ a non-dropped, unsuppressed record. It stamps `records.config_sha`.
 The fingerprint is SHA-256 of an ordered JSON array of pairs, each
 containing the file name and its exact base64-encoded bytes. The order is
 `outbound.yaml`, `lane.json`, `mcp.json`; a missing file contributes null.
-Both the terminal event and the sampled batch retain that fingerprint.
+Terminal validation and canary arrivals both retain that fingerprint.
+A separate arrival event advances allocation. The initial cleared state
+is seeded from existing terminal evidence. A durable park reopens arrival
+eligibility; a configuration stamp or a memo hit leaves the existing
+arrival intact. The batch watermark keeps consumed arrivals consumed
+even when the batch is voided. A void retains its membership as audit
+evidence and participates in neither confidence nor andon.
 Confidence starts at its configured 0–10 value. Each reviewed pass adds
 one and each reviewed fail subtracts one after clamping to that range.
 See [canary operation](../product/canary.md) for the exact sampling windows,

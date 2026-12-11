@@ -421,6 +421,93 @@ test('phase 3 samples disjoint batches at 10, 15, 20, 25 and 30, then decays, ra
   });
 });
 
+test('a recorded clear survives rerun and configuration changes; park and restore produce one new arrival', async (t) => {
+  const step = {
+    id:'qualify',kind:'enrich',action:'tool_call',inputs:['business_name'],
+    tool:{server:'fake',tools:['FIT'],effect:{class:'data_lookup'}},
+    output_map:{fixture_tool:'verdict'},outputs:{fixture_tool:{type:'string',description:'Fixture verdict'}},
+  };
+  const list=fixture(t,[step],[{_row_id:'one'}]);
+  const configPath=join(list,'outbound.yaml');
+  const config=JSON.parse(readFileSync(configPath,'utf8'));
+  writeFileSync(configPath,JSON.stringify({...config,canary:{...policy,batch_size:1,first_at:1}}));
+  const fake = join(list,'fit.cjs');
+  writeFileSync(fake,"console.log(JSON.stringify({verdict:'qualified'}));");
+  writeFileSync(join(list,'mcp.json'),JSON.stringify({mcpServers:{fake:{
+    type:'command',command:process.execPath,args:[fake],cwd:list,
+    tools:[{slug:'FIT',input_schema:{type:'object'},invoke:{argv:[],result:'stdout_json'}}],
+  }}}));
+  const pipeline=(...args)=>command(list,'pipeline',list,...args);
+  const batches=()=>JSON.parse(command(list,'canary','list',list).stdout).result;
+  const first=pipeline();
+  assert.equal(first.status,0,first.stdout+first.stderr);
+  assert.equal(batches().batches.length,1);
+  const beforeDigest=configDigest(list);
+  appendFileSync(configPath,'\n');
+  assert.notEqual(configDigest(list),beforeDigest);
+  const rerun=pipeline('--rerun-step','qualify');
+  assert.equal(rerun.status,0,rerun.stdout+rerun.stderr);
+  assert.equal(JSON.parse(rerun.stdout).result.pipeline.by_step.qualify,1);
+  assert.equal(batches().batches.length,1);
+  const voided=command(list,'canary','void',list,'1','--note','fixture void');
+  assert.equal(voided.status,0,voided.stdout+voided.stderr);
+  assert.equal(JSON.parse(voided.stdout).result.released_records,1);
+  assert.equal(batches().voided_count,1);
+  assert.equal(batches().pending_count,0);
+  const shown=JSON.parse(command(list,'canary','show',list,'1').stdout).result;
+  assert.equal(shown.batch.verdict,'void');
+  assert.deepEqual(shown.members.map(({record_id})=>record_id),['one']);
+  assert.equal(pipeline('--rerun-step','qualify').status,0);
+  assert.equal(batches().batches.length,0);
+  const db=openListDb({listDir:list,readonly:false});
+  db.prepare("UPDATE records SET disqualified_gate='park_fixture',disqualified_at=? WHERE _row_id='one'").run(new Date().toISOString());
+  db.close();
+  const restore=command(list,'rejected','restore',list,'--gate','park_fixture','--reason','Fixture evidence');
+  assert.equal(restore.status,0,restore.stdout+restore.stderr);
+  assert.equal(pipeline().status,0);
+  assert.deepEqual(batches().batches.map(({seq})=>seq),[2]);
+  assert.equal(pipeline().status,0);
+  assert.deepEqual(batches().batches.map(({seq})=>seq),[2]);
+});
+
+test('a voided acquisition window is not re-used for an unrelated first arrival', async (t) => {
+  const list=fixture(t,[{id:'qualify',kind:'filter',type:'field_check',inputs:['business_name'],
+    conditions:[{field:'business_name',operator:'is_not_empty'}]}],[{_row_id:'one'},{_row_id:'two'}]);
+  const configPath=join(list,'outbound.yaml');
+  const config=JSON.parse(readFileSync(configPath,'utf8'));
+  writeFileSync(configPath,JSON.stringify({...config,canary:{...policy,batch_size:1,first_at:1}}));
+  await runPipelineDataflow({listDir:list,where:"_row_id='one'"});
+  const result=command(list,'canary','void',list,'--from-seq','1','--through-seq','1','--note','fixture void');
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  const out=JSON.parse(result.stdout).result;
+  assert.equal(out.next_in,1);
+  assert.deepEqual(out.sequences,[1]);
+  await runPipelineDataflow({listDir:list,where:"_row_id='two'"});
+  const batch=JSON.parse(command(list,'canary','show',list,'2').stdout).result;
+  assert.deepEqual(batch.members.map(({record_id})=>record_id),['two']);
+});
+
+test('withdraw and re-clear produces one extra arrival under the same configuration', async (t) => {
+  const list=fixture(t,[{id:'qualify',kind:'filter',type:'field_check',inputs:['business_name'],
+    conditions:[{field:'business_name',operator:'is_not_empty'}]}],[{_row_id:'one'},{_row_id:'two'}]);
+  const configPath=join(list,'outbound.yaml');
+  const config=JSON.parse(readFileSync(configPath,'utf8'));
+  writeFileSync(configPath,JSON.stringify({...config,canary:{...policy,batch_size:1,first_at:1}}));
+  await runPipelineDataflow({listDir:list,where:"_row_id='one'"});
+  await runPipelineDataflow({listDir:list,where:"_row_id='two'"});
+  const receipt=command(list,'withdraw',list,'--since-batch','1','--from-step','qualify','--yes');
+  assert.equal(receipt.status,0,receipt.stdout+receipt.stderr);
+  const count=()=>JSON.parse(command(list,'canary','list',list).stdout).result.batches.length;
+  assert.equal(count(),3);
+  await runPipelineDataflow({listDir:list,where:"_row_id='two'"});
+  assert.equal(count(),3);
+  inspect(list,(db)=>{
+    assert.equal(db.prepare("SELECT count(*) AS n FROM stage_transitions WHERE record_id='two' AND stage='@canary_arrival'").get().n,2);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM stage_transitions WHERE record_id='two' AND stage='@terminal'").get().n,1);
+    assert.equal(db.prepare("SELECT disqualified_gate FROM records WHERE _row_id='two'").get().disqualified_gate,'');
+  });
+});
+
 test('refusal recognition is closed and preserves ordinary terminal rejects', () => {
   for (const [reason, code] of [
     ['spend ledger: cap $8 reached', 'spend_cap'],

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readConfig } from '../orchestrator/lib/config.js';
 import { runPipelineDataflow, withdrawalSteps } from '../orchestrator/pipeline/dataflow.js';
-import { hasFactoryTable } from '../orchestrator/pipeline/factory-line.js';
+import { ensureFactorySchema, hasFactoryTable } from '../orchestrator/pipeline/factory-line.js';
 import { ensureRecordColumns, openGlobalSuppressionDb, openListDb, revokeQueuedDraftsForRecord } from '../orchestrator/runtime/db.js';
 import { resolveListDir } from '../orchestrator/runtime/paths.js';
 import { assertListAccessForMutation, filterRecordsForCanary } from '../orchestrator/policy/canary-isolation.js';
@@ -45,13 +45,13 @@ export const withdrawCommand = async ({ list, batch, from, yes, dryRun, preview 
   const select = (db: ReturnType<typeof openListDb>) => {
     const sent = sentReceipts(listDir);
     if (!hasFactoryTable(db, 'canary_batches')) throw new Error(`No canary batch ${batch}.`);
-    const anchor = db.prepare('SELECT config_sha,through_transition FROM canary_batches WHERE seq=?').get(batch) as
-      { config_sha: string; through_transition: number } | undefined;
-    if (!anchor) throw new Error(`No canary batch ${batch}.`);
+    const anchor = db.prepare('SELECT config_sha,through_transition,verdict FROM canary_batches WHERE seq=?').get(batch) as
+      { config_sha: string; through_transition: number; verdict: string | null } | undefined;
+    if (!anchor || anchor.verdict === 'void') throw new Error(`No active canary batch ${batch}.`);
     const candidates = db.prepare(`
       SELECT t.record_id,r.launched_at,r.contact_email,r.email_primary,r.domain
       FROM stage_transitions t JOIN records r ON r._row_id=t.record_id
-      WHERE t.stage='@terminal' AND t.config_sha=? AND t.id>? ORDER BY t.id
+      WHERE t.stage IN ('@terminal','@canary_arrival') AND t.config_sha=? AND t.id>? GROUP BY t.record_id ORDER BY MIN(t.id)
     `).all(anchor.config_sha, anchor.through_transition) as Candidate[];
     const targets: Target[] = candidates.map((row) => {
       const wasSent = Boolean(row.launched_at || sent.has(row.record_id));
@@ -82,6 +82,7 @@ export const withdrawCommand = async ({ list, batch, from, yes, dryRun, preview 
   if (suppress.some((target) => !target.identifiers.length)) throw new Error('A sent record has no suppression identifier.');
   const db = openListDb({ listDir, readonly: false });
   try {
+    ensureFactorySchema(db);
     const at = new Date().toISOString();
     db.transaction(() => {
       if (JSON.stringify(select(db)) !== JSON.stringify(selected)) throw new Error('Withdrawal selection changed; re-preview it.');
