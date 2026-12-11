@@ -203,8 +203,10 @@ The operator doesn't need to know the commands. They stay in conversation; the a
 Run `ao watch LIST CONDITION` in the background. Its exit is your wake-up.
 Use `next-canary`, `stall`, `andon`, `run-end`, `refusal` or `any`. For example,
 `ao watch home-health refusal --code wallet_floor --timeout 2h --json`
-returns the next matching refusal. A waiting canary is returned immediately
-with its members and evidence. The default poll interval is five seconds,
+returns a matching refusal since the active run started. Use `--since 1h`
+to look back an hour. A waiting canary is returned immediately with its
+members and evidence. An idle lane's `run-end` returns its latest recorded
+stop, including the stop time. The default poll interval is five seconds,
 and `--interval` overrides it. Exit 0 means the condition matched, exit 2
 means nothing happened by the deadline, and exit 1 means an error occurred.
 The bare `ao watch LIST` still streams activity.

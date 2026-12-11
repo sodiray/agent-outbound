@@ -183,7 +183,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
   return withFactoryQueue(`lane:${listDir}`, () => withCommandEnvironment(commandEnv, async () => {
     assertFactoryRunning(listDir, config.canary);
     const since = new Date().toISOString();
-    const finish = observeFactoryRun(listDir);
+    const finish = observeFactoryRun(listDir, runId);
     try {
       const snapshot = startSnapshot();
       const state = { ready: 0, already_ready: snapshot.ready, considered: 0, reserved: 0, spent: 0, slices: 0 };

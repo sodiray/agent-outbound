@@ -233,9 +233,15 @@ The watcher opens SQLite read-only, retries busy or locked reads, and
 never calls a provider. `next-canary` uses the canary show payload.
 `stall` includes the affected station and wait, `andon` includes the two
 failing batches, and `run-end` includes the final slice and stop reason
-from the run journal. `refusal` starts at watch time and reads persistence
-and preflight journal refusals. `any` names the earliest matching event
-seen at a poll. Timeout returns the board with exit 2.
+and its timestamp from the run journal. Every condition checks the
+current state when the watch arms. An active run is watched through its
+stop, and an idle lane returns its latest recorded stop immediately.
+With no recorded stop, the watch waits for the first one. `refusal`
+reads persisted and preflight journal refusals since the active run's
+start, or since arm time for an idle lane. `--since` supplies an ISO
+timestamp or a duration such as `1h` for `refusal` and `any`. `any`
+names the earliest eligible current event, falling back to the latest
+recorded run stop when idle. Timeout returns the board with exit 2.
 
 ## Tool failures and retry windows
 

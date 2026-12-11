@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { getEnv } from '../orchestrator/runtime/env.js';
@@ -15,7 +15,13 @@ const runFile = (listDir: string) => join(getInternalDir(listDir), 'factory-run-
 const walletFile = (listDir: string) => join(getInternalDir(listDir), 'wallet-balances.json');
 const tenMinutes = 600_000;
 const readJson = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
-const readLocal = (path: string): unknown => existsSync(path) ? readJson(path) : null;
+const readLocal = (path: string): unknown => {
+  try { return readJson(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return null;
+  }
+};
 const atomicJson = (path: string, value: unknown) => {
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
@@ -35,8 +41,8 @@ const alive = (pid: number) => {
   catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
 };
 
-export const observeFactoryRun = (listDir: string) => {
-  const observation = { pid: process.pid, started_at: isoNow() };
+export const observeFactoryRun = (listDir: string, runId: string) => {
+  const observation = { pid: process.pid, run_id: runId, started_at: isoNow() };
   atomicJson(runFile(listDir), observation);
   return () => atomicJson(runFile(listDir), { ...observation, ended_at: isoNow() });
 };
@@ -46,11 +52,12 @@ export const factoryRunWindow = (listDir: string, now: number) => {
   const started = when(raw.started_at);
   const ended = when(raw.ended_at);
   const pid = raw.pid;
+  const runId = typeof raw.run_id === 'string' ? raw.run_id : undefined;
   if (!Number.isFinite(started) || started > now) return null;
-  if (Number.isFinite(ended) && ended <= now) return { started, ended };
+  if (Number.isFinite(ended) && ended <= now) return { started, ended, runId };
   if ((Number.isFinite(ended) && ended > now) ||
       (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && alive(pid))) {
-    return { started, ended: null };
+    return { started, ended: null, runId };
   }
   return null;
 };

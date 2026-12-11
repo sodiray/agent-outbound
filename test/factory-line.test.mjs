@@ -227,8 +227,27 @@ test('blocking watch sees a batch formed after start, immediately sees an open b
 test('blocking watch returns a new journal refusal and the final active-run slice', async (t) => {
   const list = fixture(t, [], []);
   const log = join(list, '.outbound/logs/factory-run-abc123.jsonl');
-  const append = (event) => appendFileSync(log, JSON.stringify({ ...event, at: new Date().toISOString() }) + '\n');
+  const marker = join(list, '.outbound/factory-run-active.json');
+  const old = new Date(Date.now() - 60_000).toISOString();
+  const activeAt = new Date(Date.now() - 30_000).toISOString();
+  const historicalStop = { event: 'stop', at: old, reason: 'target', exit: 0 };
+  writeFileSync(join(list, '.outbound/logs/factory-run-abb123.jsonl'), JSON.stringify(historicalStop) + '\n');
+  const append = (event) => {
+    const at = new Date().toISOString();
+    appendFileSync(log, JSON.stringify({ ...event, at }) + '\n');
+    return at;
+  };
   append({ event:'refusal',code:'wallet_floor',detail:'older refusal' });
+  const idle = command(list, 'watch', list, 'run-end', '--timeout', '20ms', '--json');
+  assert.equal(idle.status, 0, idle.stderr + idle.stdout);
+  assert.equal(JSON.parse(idle.stdout).result.run.at, old);
+  const since = command(list, 'watch', list, 'refusal', '--code', 'wallet_floor', '--since', old, '--timeout', '20ms', '--json');
+  assert.equal(since.status, 0, since.stderr + since.stdout);
+  assert.equal(JSON.parse(since.stdout).result.refusal.detail, 'older refusal');
+  writeFileSync(marker, JSON.stringify({ started_at: activeAt, run_id: 'abc123', pid: process.pid }));
+  const existing = command(list, 'watch', list, 'refusal', '--code', 'wallet_floor', '--timeout', '20ms', '--json');
+  assert.equal(existing.status, 0, existing.stderr + existing.stdout);
+  assert.equal(JSON.parse(existing.stdout).result.refusal.detail, 'older refusal');
   const start = (...args) => {
     const child = spawn(process.execPath, [cli,'watch',list,...args,'--timeout','8s','--interval','30ms','--json']);
     const result = { out:'',err:'' };
@@ -242,16 +261,24 @@ test('blocking watch returns a new journal refusal and the final active-run slic
       });
     });
   };
-  const refusal = start('refusal','--code','wallet_floor');
-  const run = start('run-end');
+  const refusal = start('refusal','--code','wallet_floor','--since',new Date().toISOString());
+  const run = start('run-end').then((hit) => { assert.equal(hit.result.run.run_id, 'abc123'); return hit; });
   await sleep(600);
+  writeFileSync(join(list, '.outbound/logs/factory-run-abc124.jsonl'),
+    JSON.stringify({ ...historicalStop, at: new Date().toISOString() }) + '\n');
+  await sleep(50);
   append({ event:'refusal',code:'spend_cap',detail:'other code' });
   append({ event:'refusal',code:'wallet_floor',detail:'new refusal' });
   append({ event:'slice',slice:2,ready:23,target:50 });
-  append({ event:'stop',reason:'budget_preflight',exit:1 });
+  const endedAt = append({ event:'stop',reason:'budget_preflight',exit:1 });
+  writeFileSync(marker, JSON.stringify({ started_at: activeAt, ended_at: endedAt, run_id: 'abc123', pid: process.pid }));
   assert.equal((await refusal).result.refusal.detail,'new refusal');
   assert.equal((await run).result.final_slice.line,'Slice 2: 23/50 ready');
   assert.equal((await run).result.run.reason,'budget_preflight');
+  const late = command(list, 'watch', list, 'any', '--timeout', '20ms', '--json');
+  assert.equal(late.status, 0, late.stderr + late.stdout);
+  assert.equal(JSON.parse(late.stdout).result.run.at, endedAt);
+  assert.equal(JSON.parse(late.stdout).result.run.run_id, 'abc123');
 });
 
 test('historical status counts real passes and parks, with observation priority and as-of fences', (t) => {

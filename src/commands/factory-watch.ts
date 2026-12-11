@@ -1,15 +1,17 @@
 import Database from 'better-sqlite3';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { canaryFailurePair, hasFactoryTable, refusalCodes } from '../orchestrator/pipeline/factory-line.js';
 import { getDbPath, getLogsDir, resolveListDir } from '../orchestrator/runtime/paths.js';
 import { canaryCommand, statusCommand, statusMarkdown } from './factory-line.js';
+import { factoryRunWindow } from './factory-observations.js';
 
 type Row = Record<string, unknown>;
 const conditions = ['next-canary', 'stall', 'andon', 'run-end', 'refusal', 'any'] as const;
 type Condition = typeof conditions[number];
-type Hit = { condition: Exclude<Condition, 'any'>; at: string; result: Record<string, Row | Row[] | null> };
+type RunEnd = { condition: 'run-end'; at: string; result: { run: Row & { run_id: string }; final_slice: Row | null } };
+type Hit = RunEnd | { condition: Exclude<Condition, 'any' | 'run-end'>; at: string; result: Record<string, Row | Row[] | null> };
 
 const measure = (text: string, bare: number) => {
   const result = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(text);
@@ -18,24 +20,32 @@ const measure = (text: string, bare: number) => {
   return value;
 };
 
-const journalHits = (listDir: string, since: string, want: (condition: Condition) => boolean, code: string): Hit[] => {
+const unlessMissing = <T>(read: () => T, fallback: T) => {
+  try { return read(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return fallback;
+  }
+};
+
+const byTime = (a: Hit, b: Hit) => Date.parse(a.at) - Date.parse(b.at);
+const journalHits = (listDir: string, since: number, want: (condition: Condition) => boolean, code: string): Hit[] => {
   const dir = getLogsDir(listDir);
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((file) => /^factory-run-[a-f0-9-]+\.jsonl$/.test(file)).flatMap((file) => {
-    const path = join(dir, file);
-    if (Math.ceil(statSync(path).mtimeMs) < Date.parse(since)) return [];
-    const lines = readFileSync(path, 'utf8').split('\n').slice(0, -1);
+  return unlessMissing(() => readdirSync(dir), []).flatMap((file) => {
+    const runId = /^factory-run-([a-f0-9-]+)\.jsonl$/.exec(file)?.[1];
+    if (!runId) return [];
+    const lines = unlessMissing(() => readFileSync(join(dir, file), 'utf8'), '').split('\n').slice(0, -1);
     const notes: Row[] = lines.filter(Boolean).map((line) => JSON.parse(line));
     const stop = notes.filter((note) => note.event === 'stop').at(-1);
     const output: Hit[] = [];
-    if (want('run-end') && stop && String(stop.at) >= since) {
+    if (want('run-end') && stop) {
       const slice = notes.filter((note) => note.event === 'slice').at(-1);
       const final_slice = slice ? { slice: slice.slice, ready: slice.ready,
         target: slice.target, line: slice.summary_line ?? `Slice ${slice.slice}: ${slice.ready}/${slice.target ?? '—'} ready` } : null;
-      output.push({ condition: 'run-end', at: String(stop.at), result: { run: { run_id: file.slice('factory-run-'.length, -'.jsonl'.length), ...stop }, final_slice } });
+      output.push({ condition: 'run-end', at: String(stop.at), result: { run: { ...stop, run_id: runId }, final_slice } });
     }
     if (want('refusal')) {
-      const refusal = notes.find((note) => note.event === 'refusal' && String(note.at) >= since && (!code || note.code === code));
+      const refusal = notes.find((note) => note.event === 'refusal' && Date.parse(String(note.at)) >= since && (!code || note.code === code));
       if (refusal) output.push({ condition: 'refusal', at: String(refusal.at), result: { refusal } });
     }
     return output;
@@ -45,8 +55,8 @@ const journalHits = (listDir: string, since: string, want: (condition: Condition
 const canaryShow = (listDir: string, sequence: number) =>
   canaryCommand({ action: 'show', list: listDir, sequence, verdict: '', note: '', decision: '', reviewer: '' });
 
-export const watchFactory = async ({ list, condition, timeout, interval, code }: {
-  list: string; condition: string; timeout: string; interval: string; code: string;
+export const watchFactory = async ({ list, condition, timeout, interval, code, since = '' }: {
+  list: string; condition: string; timeout: string; interval: string; code: string; since?: string;
 }) => {
   if (!conditions.some((entry) => entry === condition)) throw new Error(`Use one of: ${conditions.join(', ')}.`);
   if (code && (!['refusal', 'any'].includes(condition) || !(code === 'tool_error' || refusalCodes.some((key) => key === code)))) {
@@ -54,10 +64,18 @@ export const watchFactory = async ({ list, condition, timeout, interval, code }:
   }
   const wait = measure(timeout, 1000);
   const cadence = measure(interval, 1000);
-  const started = new Date().toISOString();
-  const deadline = Date.now() + wait;
+  const armed = Date.now();
+  const deadline = armed + wait;
   const listDir = resolveListDir(list);
   const want = (key: Condition) => condition === 'any' || condition === key;
+  if (since && !want('refusal')) throw new Error('Use --since with refusal or any.');
+  const window = factoryRunWindow(listDir, armed);
+  const active = window?.ended === null ? window : null;
+  const refusalSince = since
+    ? (/^\d{4}-\d{2}-\d{2}T/.test(since) ? Date.parse(since) : armed - measure(since, 1000))
+    : active?.started ?? armed;
+  if (!Number.isFinite(refusalSince)) throw new Error('Invalid --since. Use an ISO timestamp or a duration such as 1h.');
+  const refusalSinceIso = new Date(refusalSince).toISOString();
   const board = (flags: string[]) => statusCommand({ list: listDir, all: false, flags, asOf: '', since: '1h', stage: '' }).sections;
   const attempt = (): Hit | undefined => {
     const db = new Database(getDbPath(listDir), { readonly: true, fileMustExist: true, timeout: 50 });
@@ -84,21 +102,26 @@ export const watchFactory = async ({ list, condition, timeout, interval, code }:
         }
       }
       if (want('refusal') && hasFactoryTable(db, 'refusals')) {
-        const refusal = db.prepare(`SELECT * FROM refusals WHERE occurred_at>=? AND (?='' OR code=?) ORDER BY occurred_at,id LIMIT 1`)
-          .get(started, code, code) as Row | undefined;
+        const refusal = db.prepare(`SELECT * FROM refusals WHERE julianday(occurred_at)>=julianday(?) AND (?='' OR code=?) ORDER BY julianday(occurred_at),id LIMIT 1`)
+          .get(refusalSinceIso, code, code) as Row | undefined;
         if (refusal) hits.push({ condition: 'refusal', at: String(refusal.occurred_at), result: { refusal } });
       }
       if (want('refusal') && (!code || code === 'tool_error') && hasFactoryTable(db, 'factory_tool_stops')) {
         const stop = db.prepare(`SELECT 'tool_error' AS code, step_id, count, detail, evidence, occurred_at, run_id
-          FROM factory_tool_stops WHERE occurred_at>=? ORDER BY occurred_at,id LIMIT 1`).get(started) as Row | undefined;
+          FROM factory_tool_stops WHERE julianday(occurred_at)>=julianday(?) ORDER BY julianday(occurred_at),id LIMIT 1`).get(refusalSinceIso) as Row | undefined;
         if (stop) {
           const { evidence, ...fields } = stop;
           hits.push({condition:'refusal',at:String(fields.occurred_at),
             result:{refusal:{...fields,...JSON.parse(String(evidence))}}});
         }
       }
-      if (want('run-end') || want('refusal')) hits.push(...journalHits(listDir, started, want, code));
-      return hits.sort((a,b) => a.at.localeCompare(b.at))[0];
+      const journal = want('run-end') || want('refusal') ? journalHits(listDir, refusalSince, want, code) : [];
+      const stops = journal.filter((hit) => hit.condition === 'run-end').sort(byTime);
+      hits.push(...journal.filter((hit) => hit.condition === 'refusal'));
+      const stopped = stops.find((hit) => Date.parse(hit.at) >= (active?.started ?? armed) &&
+        (!active?.runId || hit.result.run?.run_id === active.runId));
+      if (stopped) hits.push(stopped);
+      return hits.sort(byTime)[0] ?? (active ? undefined : stops.at(-1));
     } finally { db.close(); }
   };
   const busy = (error: unknown) => /^SQLITE_(BUSY|LOCKED)/.test(String((error as { code?: string })?.code));
