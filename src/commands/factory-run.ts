@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { readConfig } from '../orchestrator/lib/config.js';
-import { flattenPipelineSteps } from '../orchestrator/lib/subpipelines.js';
+import { factoryPreparation } from '../orchestrator/pipeline/factory-preparation.js';
 import { hasUnapprovedPipelineReview, runPipelineDataflow } from '../orchestrator/pipeline/dataflow.js';
 import { assessYield, saveYieldSlice, yieldLine, type YieldRow } from '../orchestrator/pipeline/yield-contracts.js';
 import { baselineFactoryClears, configDigest, ensureFactorySchema, hasFactoryTable, isLaneRefusal, persistRefusal, refusalCode, type RefusalCode } from '../orchestrator/pipeline/factory-line.js';
@@ -43,7 +43,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
   if (errors.length) throw new Error(`Invalid config: ${errors.join('; ')}`);
   const policy = config.factory_run;
   if (!config.canary || !policy) throw new Error('--until requires canary and factory_run policy blocks.');
-  const steps = flattenPipelineSteps(config);
+  const { steps, ...preparation } = factoryPreparation(config);
   const stepIds = new Set(steps.map((step) => String(step.id)));
   const orderedSteps = steps.map((step) => ({ id: String(step.id), on_fail: String(step.on_fail ?? '') }));
   const stationOrder = new Map(orderedSteps.map(({ id }, rank) => [id, rank]));
@@ -51,12 +51,6 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
   const contacts = new Set(policy.contact_steps);
   const contactParams = [...contacts];
   if ([...contacts].some((id) => !steps.some((step) => step.id === id))) throw new Error('Unknown factory_run contact step.');
-  if (steps.some((step) => /^(?:send_|linkedin_connect$|action$|on_event$)/.test(String(step.kind || '')) || step.side_effecting === true)) {
-    throw new Error('Bounded runs require a preparation-only pipeline.');
-  }
-  if (steps.some((step) => JSON.stringify(step.tool ?? {}).includes('"external_mutation"'))) {
-    throw new Error('Bounded runs refuse an external-mutation tool.');
-  }
   const isolation = assertListAccessForMutation(listDir);
   const filter = where.trim();
   const canSource = !filter && isolation.mode === 'off' && Boolean(config.source?.searches?.length || config.source?.strategies?.length);
@@ -199,7 +193,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
       } finally { db.close(); }
       const snapshot = startSnapshot();
       const state = { ready: 0, already_ready: snapshot.ready, considered: 0, reserved: 0, spent: 0, slices: 0 };
-      line({ event: 'start', target: until, already_ready: snapshot.ready, ...(cohortReceipt ? { cohort: cohortReceipt } : {}) });
+      if (preparation.dormant_actions.length) progress(`Dormant outbound actions: ${preparation.dormant_actions.join(', ')}\n`);
+      line({ event: 'start', preparation, target: until, already_ready: snapshot.ready, ...(cohortReceipt ? { cohort: cohortReceipt } : {}) });
       const attempted = new Set<string>();
       const priorCategories = new Set<string>();
       const complete = (reason: string, refusal?: { code: RefusalCode; detail: string }) => {
@@ -216,7 +211,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         }
         const exit = reason === 'target' || reason === 'no_candidates' ? 0 : 1;
         line({ event: 'stop', reason, exit, ...state });
-        return { ...state, target: until, run_id: runId, stop: reason, logfile: log, exit };
+        return { ...state, preparation, target: until, run_id: runId, stop: reason, logfile: log, exit };
       };
       while (state.ready < until && state.considered < maxRows) {
         if (configDigest(listDir) !== digest) return complete('config_drift');

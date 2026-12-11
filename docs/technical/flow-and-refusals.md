@@ -235,6 +235,15 @@ last good balance observation, without subtracting already reflected costs.
 Yield is `warming` until the slice has at least one canary batch of newly
 sourced rows and that step has enough fresh decisions.
 
+Bounded runs admit declared side-effecting tool enrichments that write
+record outputs and whose primary and fallback tool effects are all
+`data_lookup` or `data_enrichment` without a channel. Unknown effects
+on side-effecting steps and outbound actions refuse preflight.
+`factory_run.dormant_actions` can name a conditional leaf action.
+The bounded executor excludes it before station execution, even if its
+`when` would pass. Config validation and run receipts name those actions.
+Other pipeline entry points retain their own execution policy.
+
 A bounded run with `--where` uses the same record predicate as
 `pipeline --where`. It freezes the matching, visible record IDs before
 admission and selects only eligible pending work within that set. Each

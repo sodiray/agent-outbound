@@ -1,3 +1,4 @@
+import { factoryPreparation } from '../orchestrator/pipeline/factory-preparation.js';
 import { validateLineage } from './lineage.js';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -282,6 +283,16 @@ export const configValidateCommand = async ({ list, filePath = '' }: { list: str
     }
   }
 
+  const factory = (() => {
+    if (!config.factory_run) return undefined;
+    try {
+      const { dormant_actions, local_enrichments } = factoryPreparation(config);
+      return { dormant_actions, local_enrichments };
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+      return undefined;
+    }
+  })();
   const refs = collectConfigToolRefs(config || {});
   const connected = new Set((!hasLineage ? await listConnectedToolkits().catch(() => [] as string[]) : []).map((item) => String(item || '').toUpperCase()));
   for (const ref of refs) {
@@ -299,6 +310,7 @@ export const configValidateCommand = async ({ list, filePath = '' }: { list: str
     ok: errors.length === 0,
     errors,
     warnings,
+    ...(factory ? { factory } : {}),
     value_files: valueFiles,
     ...(hasLineage ? { divergences: lineage.divergences } : {}),
   };

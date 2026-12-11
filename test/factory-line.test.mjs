@@ -1,3 +1,4 @@
+import { factoryPreparation } from '../dist/orchestrator/pipeline/factory-preparation.js';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { estimateFactorySlice, factorySliceSpend } from '../dist/commands/factory-budget.js';
@@ -847,6 +848,52 @@ test('bounded run attempts the most advanced 50 of 90 pending rows and counts on
   assert.match(reply.stderr, /Slice 5: \+5 ready this run \(25\/50\) · 56 already ready/);
   assert.match(reply.stderr, /^fresh: entry 10 · qualified 10 · decide 10$/m);
   assert.doesNotMatch(reply.stderr, /warming unused|\(0 fresh decisions\)/);
+});
+
+test('a bounded run admits classified ownership and physically fences a dormant handoff', (t) => {
+  const ownership = { id:'ownership',kind:'enrich',action:'tool_call',side_effecting:true,
+    tool:{server:'fixture',tools:['OWNERSHIP'],effect:{class:'data_enrichment'}},
+    output_map:{owned:'owned'},outputs:{owned:{type:'string',description:'Ownership verdict'}} };
+  const handoff = { id:'handoff',kind:'action',side_effecting:true,depends_on:['ownership'],
+    idempotency:{key_source:['_row_id'],scope:'list'},
+    tool:{server:'fixture',tools:['ENROLL'],effect:{class:'human_contact',channel:'email'}},
+    when:{conditions:[{field:'owned',operator:'eq',value:'yes'}]},inputs:['owned'] };
+  const fixturePolicy = { slice_rows:1,source_max_usd:0,daily_share_usd:1,wallets:['local'],
+    contact_steps:['ownership'],dormant_actions:['handoff'] };
+  const list = fixture(t,[ownership,handoff],[{_row_id:'reviewed-maker'}]);
+  const path = join(list,'outbound.yaml');
+  const config = { ...JSON.parse(readFileSync(path,'utf8')), factory_run:fixturePolicy };
+  writeFileSync(path,JSON.stringify(config));
+  writeFileSync(join(list,'.outbound/wallet-balances.json'),JSON.stringify([
+    {wallet:'local',balance_usd:1,observed_at:new Date().toISOString()},
+  ]));
+  const tool = join(list,'tool.mjs');
+  writeFileSync(tool,`
+    import { appendFileSync } from 'node:fs';
+    appendFileSync(${JSON.stringify(join(list,'calls'))}, process.argv[2]+'\\n');
+    console.log(JSON.stringify({owned:'yes'}));
+  `);
+  writeFileSync(join(list,'mcp.json'),JSON.stringify({mcpServers:{fixture:{
+    type:'command',command:process.execPath,args:[tool],tools:['OWNERSHIP','ENROLL'].map((slug) =>
+      ({slug,invoke:{argv:[slug],result:'stdout_json'}})),
+  }}}));
+  const checked = command(list,'config','validate',list);
+  assert.equal(checked.status,0,checked.stderr+checked.stdout);
+  const readback = JSON.parse(checked.stdout);
+  assert.deepEqual((readback.result ?? readback).factory,{dormant_actions:['handoff'],local_enrichments:['ownership']},checked.stdout);
+  const run = command(list,'run',list,'--until','1','ready','--budget','1','--max-rows','2','--where','rowid = 1');
+  assert.equal(run.status,0,run.stderr+run.stdout);
+  assert.equal(JSON.parse(run.stdout).result.ready,1);
+  assert.match(run.stderr,/Dormant outbound actions: handoff/);
+  assert.equal(readFileSync(join(list,'calls'),'utf8'),'OWNERSHIP\n');
+  inspect(list,(db) => assert.equal(db.prepare("SELECT count(*) AS n FROM pipeline_events WHERE step_id='handoff'").get().n,0));
+  const withSteps = (pipeline, dormant_actions = ['handoff']) =>
+    ({ pipeline, factory_run:{ ...fixturePolicy,dormant_actions } });
+  assert.throws(() => factoryPreparation(withSteps([ownership,handoff],[])),/handoff.*outbound/);
+  assert.throws(() => factoryPreparation(withSteps([{ ...ownership,tool:{server:'x'} },handoff])),/ownership.*unclassified/);
+  assert.throws(() => factoryPreparation(withSteps([{ ...ownership,waterfall:[handoff.tool] },handoff])),/ownership.*outbound/);
+  assert.throws(() => factoryPreparation(withSteps([ownership,{ ...handoff,when:undefined }])),/conditional leaf/);
+  assert.throws(() => factoryPreparation(withSteps([ownership,handoff,{...ownership,id:'after',depends_on:['handoff']}])),/conditional leaf/);
 });
 
 test('bounded where selects only the existing cohort, with no sourcing or historic arrivals', (t) => {

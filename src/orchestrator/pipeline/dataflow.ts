@@ -1,3 +1,4 @@
+import { factoryPreparation } from './factory-preparation.js';
 import { classifyToolFailure, custodyWake, readPendingToolOriginals, readRetryWindows, toolErrorWake, type SliceToolFailure } from './factory-tool-errors.js';
 import { countYieldDecision } from './yield-contracts.js';
 import { baselineFactoryClears, canaryState, configDigest, ensureFactorySchema, enterStation, isLaneRefusal, leaveStation, persistRefusal, refusalCode, refusalSummary, terminalArrival } from './factory-line.js';
@@ -1098,7 +1099,8 @@ export const runPipelineDataflow = async ({
   graph.warnings.forEach((warning) => console.warn(warning));
   if (graph.errors.length > 0) throw new Error(`Invalid pipeline graph: ${graph.errors.join('; ')}`);
 
-  const rawSteps: any[] = flattenPipelineSteps(config).filter((step) => String(step?.kind || '') !== 'on_event');
+  const rawSteps: any[] = (factoryAdmission ? factoryPreparation(config).steps : flattenPipelineSteps(config))
+    .filter((step) => String(step?.kind || '') !== 'on_event');
   const explicitStepIds = new Set(rerunSteps.map((id) => id.trim()).filter(Boolean));
   for (const id of explicitStepIds) {
     const step = rawSteps.find((candidate) => candidate.id === id);

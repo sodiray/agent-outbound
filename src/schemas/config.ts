@@ -2376,6 +2376,7 @@ export const ConfigSchema = z.object({
     wallets: z.array(z.string().trim().min(1)).min(1),
     wallet_max_age_minutes: z.number().positive().default(60),
     contact_steps: z.array(z.string().trim().min(1)).min(1),
+    dormant_actions: z.array(z.string().trim().min(1)).default([]),
     contact_gap_ms: z.number().int().nonnegative().max(60_000).default(0),
   }).strict().optional(),
   extends: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/).optional(),
