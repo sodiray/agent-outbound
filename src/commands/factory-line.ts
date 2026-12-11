@@ -7,6 +7,7 @@ import { getDbPath, getInternalDir, resolveListDir } from '../orchestrator/runti
 import { openListDb } from '../orchestrator/runtime/db.js';
 import { canaryState, canaryWindow, configDigest, ensureFactorySchema, hasFactoryTable } from '../orchestrator/pipeline/factory-line.js';
 
+import { yieldStatus } from '../orchestrator/pipeline/yield-contracts.js';
 import { deriveStations, type Station } from './factory-history.js';
 
 type Row = Record<string, unknown>;
@@ -154,7 +155,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       spend: [spend],
       canary: [canary],
       stalls: [...flags, { flag: 'FLOW', last_advanced: latestAdvance ?? null, since_advanced_min: latestAdvance ? minutes(now - Date.parse(latestAdvance)) : null }],
-      yield: stationed.map(({ stage, advanced, rejected, yield: passRate }) => ({ stage, advanced, rejected, yield: passRate })),
+      yield: topics.includes('yield') ? yieldStatus(db, listDir, config, configDigest(listDir), asOf) : [],
       stage: [stageMetrics ?? { stage: selectedStage, waiting: null, evidence: 'unobserved' }, ...details, ...stageRefusals],
       summary: [
         ...stationed.filter(({ stage }) => stepIds.some(({ id }) => id === stage))
@@ -195,7 +196,7 @@ export const statusCommand = ({ list, all, flags, asOf, since, stage }: {
   const sections = Object.fromEntries(topics.map((topic) => [topic, {
     rows: reports.flatMap(({ lane, available }) => {
       const rows = available[topic] ?? [];
-      return all ? (rows.length ? rows : [{ count: 0 }]).map((row) => ({ lane, ...row })) : rows;
+      return all ? (rows.length || topic === 'yield' ? rows : [{ count: 0 }]).map((row) => ({ lane, ...row })) : rows;
     }),
     as_of: stamp,
   }]));

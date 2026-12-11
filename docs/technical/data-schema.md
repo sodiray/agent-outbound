@@ -351,3 +351,9 @@ causing batch and time after a successful recheck. List and global
 suppression entries use the existing registries. The shared scratch or
 configured AO global root stores factory run tickets and pacing in
 `factory-queue.sqlite`, separate from all list databases.
+
+`factory_yield_slices` is created on the first bounded run with a completed
+yield sample. Rows bind the immutable sample and its reference bands to
+the active configuration digest and completion timestamp. Historical
+yield for existing lists is computed from recorded `pipeline_events`
+without a schema change on read.

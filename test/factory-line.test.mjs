@@ -311,6 +311,7 @@ test('bounded run sources 50 ready through the native DAG and logs review and wa
   }] };
   config.pipeline = [
     { id: 'qualify', kind: 'filter', type: 'field_check', inputs: ['business_name'],
+      expect: { pass_rate: [0.35, 0.75] },
       conditions: [{ field: 'business_name', operator: 'is_not_empty' }] },
     { id: 'review', kind: 'review', depends_on: ['qualify'],
       when: { conditions: [{ field: 'business_name', operator: 'eq', value: 'Review fixture' }] } },
@@ -343,6 +344,11 @@ test('bounded run sources 50 ready through the native DAG and logs review and wa
   assert.ok(journal.some((entry) => entry.event === 'refusal' && entry.code === 'review_hold'));
   assert.match(result.stderr, /Slice 3: 50\/50 ready/);
   assert.match(result.stderr, /refused:review_hold 1/);
+  assert.equal(journal.filter((entry) => entry.event === 'yield' && entry.flag === 'YIELD').length, 3);
+  assert.match(result.stderr, /YIELD qualify 100.0%/);
+  const latest = JSON.parse(command(list, 'status', list, '--yield', '--json').stdout).yield.rows;
+  assert.deepEqual(latest, journal.filter((entry) => entry.event === 'slice').at(-1).yield);
+
   const counters = readFileSync(join(list, 'fake.calls'), 'utf8').split('\n');
   assert.equal(counters.filter((call) => call === 'CONTACT').length, 50);
 });
@@ -396,4 +402,100 @@ test('lineage requires named justification and warns on a mismatched producer gu
   const accepted = command(list, 'config', 'validate', child);
   assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
   assert.ok(JSON.parse(accepted.stdout).warnings.some((warning) => warning.includes('the gate does not share')));
+});
+
+
+test('yield uses template history, switches at 200 distinct rows, and honors an explicit band', (t) => {
+  const root = fixture(t, [], []);
+  const child = join(root, 'child');
+  const template = join(root, 'parent');
+  mkdirSync(child);
+  mkdirSync(template);
+  const cutoff = '2026-12-11T07:00:00Z';
+  const baseline = '2026-12-10T06:00:00.000Z';
+  const current = '2026-12-11T06:59:00.000Z';
+  const config = (extra = {}, expect) => ({
+    pipeline: [{ kind: 'filter', id: 'gate', type: 'field_check', conditions: [],
+      ...(expect ? { expect: { pass_rate: expect } } : {}) }], ...extra,
+  });
+  const childConfig = (extra, band) => writeFileSync(join(child, 'outbound.yaml'), JSON.stringify(config(extra, band)));
+  writeFileSync(join(template, 'outbound.yaml'), JSON.stringify(config()));
+  childConfig({ extends: 'parent' });
+  const recordEvents = (list, rows) => {
+    const db = openListDb({ listDir: list, readonly: false });
+    const insert = db.prepare("INSERT INTO pipeline_events(event_id,record_id,step_id,kind,passed,reason,occurred_at) VALUES (?,?,'gate','filter',?,?,?)");
+    const record = db.prepare('INSERT OR IGNORE INTO records(_row_id,business_name,created_at,updated_at) VALUES (?,?,?,?)');
+    db.transaction(() => {
+      for (const [id, passed, date, reason = ''] of rows) {
+        record.run(id, id, date, date);
+        insert.run(`${id}-${date}-${reason}`, id, passed, reason, date);
+      }
+    })();
+    db.close();
+  };
+  const make = (n, prefix, outcome, date) => Array.from({ length: n }, (_, i) => [`${prefix}${i}`, outcome(i), date]);
+  recordEvents(template, make(10, 'base-', (i) => Number(i < 8), baseline));
+  recordEvents(child, [
+    ...make(199, 'local-', () => 1, baseline),
+    ['local-0', 1, '2026-12-10T06:59:00.000Z'],
+    ['observed-fail', 0, current],
+    ['skip', 0, current, 'skipped:unresolved_dependencies:verify'],
+    ['park', 0, current, 'awaiting_review'],
+    ['failure', 0, current, 'HTTP 429'],
+    ['memo', 1, current, 'memoization_hit'],
+    ['future', 1, '2026-12-11T07:00:01.000Z'],
+  ]);
+  const inspect = () => {
+    const result = command(root, 'status', child, '--yield', '--as-of', cutoff, '--json');
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return JSON.parse(result.stdout).yield.rows;
+  };
+  const fromTemplate = inspect()[0];
+  assert.equal(fromTemplate.source, 'template');
+  assert.equal(fromTemplate.reference_rows, 10);
+  assert.equal(fromTemplate.expect[0].toFixed(2), '0.70');
+  assert.equal(fromTemplate.expect[1].toFixed(2), '0.90');
+  assert.equal(fromTemplate.passed, 0);
+  assert.equal(fromTemplate.rejected, 1);
+  assert.equal(fromTemplate.flag, 'YIELD');
+  recordEvents(child, [['local-199', 1, baseline]]);
+  assert.equal(inspect()[0].source, 'lane');
+  assert.equal(inspect()[0].reference_rows, 200);
+  assert.deepEqual(inspect()[0].expect, [0.9, 1]);
+  childConfig({ extends: 'parent' }, [0.21, 0.37]);
+  assert.equal(inspect()[0].source, 'explicit');
+  assert.deepEqual(inspect()[0].expect, [0.21, 0.37]);
+  childConfig({}, [0.8, 0.2]);
+  assert.equal(command(root, 'status', child, '--yield').status, 1);
+  childConfig({});
+  assert.deepEqual(inspect(), []);
+});
+
+test('an expect-only config change keeps native tool memos fresh', (t) => {
+  const list = fixture(t, [{
+    kind: 'enrich', id: 'lookup', action: 'tool_call', inputs: [],
+    tool: { server: 'fake', tools: ['LOOKUP'], effect: { class: 'data_lookup' } },
+    output_map: { label: 'label' }, outputs: { label: { type: 'string', description: 'Sample output' } },
+  }], [{ _row_id: 'memo' }]);
+  writeFileSync(join(list, 'memo-tool.mjs'), `
+    import { appendFileSync } from 'node:fs';
+    appendFileSync(new URL('./memo.calls',import.meta.url),'called\\n');
+    console.log(JSON.stringify({ label: 'fixture' }));
+  `);
+  writeFileSync(join(list, 'mcp.json'), JSON.stringify({
+    mcpServers: { fake: { type: 'command', command: process.execPath, args: [join(list, 'memo-tool.mjs')],
+      tools: [{ slug: 'LOOKUP', invoke: { argv: [], result: 'stdout_json' } }] } },
+  }));
+  assert.equal(command(list, 'pipeline', list).status, 0);
+  const file = join(list, 'outbound.yaml');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  const digest = configDigest(list);
+  const hash = () => inspect(list, (db) => db.prepare("SELECT dep_hash,policy_hash FROM staleness WHERE step_id='lookup'").get());
+  const before = hash();
+  config.pipeline[0].expect = { pass_rate: [0.8, 1] };
+  writeFileSync(file, JSON.stringify(config));
+  assert.notEqual(configDigest(list), digest);
+  assert.equal(command(list, 'pipeline', list).status, 0);
+  assert.deepEqual(hash(), before);
+  assert.equal(readFileSync(join(list, 'memo.calls'), 'utf8'), 'called\n');
 });

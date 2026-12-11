@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { readConfig } from '../orchestrator/lib/config.js';
 import { flattenPipelineSteps } from '../orchestrator/lib/subpipelines.js';
 import { hasUnapprovedPipelineReview, runPipelineDataflow } from '../orchestrator/pipeline/dataflow.js';
+import { assessYield, saveYieldSlice, yieldLine, type YieldRow } from '../orchestrator/pipeline/yield-contracts.js';
 import { configDigest, hasFactoryTable, refusalCode } from '../orchestrator/pipeline/factory-line.js';
 import { filterRecordsForCanary, assertListAccessForMutation } from '../orchestrator/policy/canary-isolation.js';
 import { inPlayWhere, isRecordCommitted, openListDb } from '../orchestrator/runtime/db.js';
@@ -153,10 +154,15 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
       state.slices += 1;
       line({ event: 'admission', slice: state.slices, estimate_usd: estimate, rows: size });
       const sourced = short && isolation.mode === 'off' ? await runSourcing({ listDir, limit: short }) : null;
-      const reportSlice = (pipeline: Awaited<ReturnType<typeof runPipelineDataflow>> | null) => {
+      const reportSlice = (pipeline: Awaited<ReturnType<typeof runPipelineDataflow>> | null, yields: YieldRow[] = []) => {
         const current = board();
-        line({ event: 'slice', slice: state.slices, sourced: sourced?.inserted_total ?? 0, pipeline, board: current.sections, ...state });
+        line({ event: 'slice', slice: state.slices, sourced: sourced?.inserted_total ?? 0, pipeline, board: current.sections, ...(yields.length ? { yield: yields } : {}), ...state });
         progress(`Slice ${state.slices}: ${state.ready}/${until} ready\n${statusMarkdown(current.sections)}`);
+        for (const row of yields.filter((entry) => entry.flag === 'YIELD')) {
+          const message = yieldLine(row);
+          line({ event: 'yield', slice: state.slices, ...row, message });
+          progress(`${message}\n`);
+        }
         return current;
       };
       if (sourced?.status === 'partial') {
@@ -181,13 +187,29 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
       }
       for (const row of scope) attempted.add(row._row_id);
       state.considered += scope.length;
+      const yieldFrom = new Date().toISOString();
       const pipeline = await runPipelineDataflow({
         listDir, where: `_row_id IN (${idsSql(scope)})`,
         factoryAdmission: (stepId, execute) => contacts.has(stepId)
           ? withFactoryQueue('provider:contacts', execute, policy.contact_gap_ms) : execute(),
       });
       state.ready = readyCount();
-      const current = reportSlice(pipeline);
+      const yields = (() => {
+        if (!('yield_sample' in pipeline) || !pipeline.yield_sample) return [];
+        const window = { from: yieldFrom, through: new Date().toISOString() };
+        try {
+          const rows = read((db) => assessYield(db, listDir, config, window, pipeline.yield_sample));
+          const db = openListDb({ listDir, readonly: false });
+          try { saveYieldSlice(db, digest, window, rows); } finally { db.close(); }
+          return rows;
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          line({ event: 'yield_unavailable', slice: state.slices, detail });
+          progress(`Yield unavailable for slice ${state.slices}: ${detail}\n`);
+          return [];
+        }
+      })();
+      const current = reportSlice(pipeline, yields);
       const refusals = 'refusals' in pipeline ? pipeline.refusals : [];
       for (const { code, count, detail } of refusals) {
         line({ event: 'refusal', slice: state.slices, code, count, detail });

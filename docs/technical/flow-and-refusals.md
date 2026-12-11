@@ -152,3 +152,32 @@ stay intact. Unsupported or external action steps fail preflight. A paused
 or rejected recheck retains the withdrawal hold or the new native gate
 decision. A completed, unsuppressed recheck can restore eligibility while
 retaining the causing batch.
+
+## Yield contracts
+
+An executable step may declare `expect: {pass_rate: [0.65, 0.85]}`. The
+closed interval is used verbatim. Both endpoints are fractions from zero
+through one, in ascending order. The declaration is observation metadata.
+It stays out of execution inputs and existing memo fingerprints.
+
+A list with `extends` and no explicit interval for a step uses the matching
+step ID and kind from the template. The band is the template's observed
+pass fraction plus or minus **10 percentage points**, clipped to `[0, 1]`.
+At 200 distinct completed local records for the step before the measurement
+window, the same formula uses that list's history. An explicit interval has
+priority. A list with neither source of contracts returns an empty yield
+section.
+
+For historical observations, each record counts once per step in a window.
+The latest substantive pass or reject wins. Skips, replayed memos, provider
+errors, refusals and parked records do not enter the denominator. Baselines
+use decisions strictly before the measurement starts. With no recent
+bounded-run slice for the active config fingerprint, `ao status --yield`
+reports the trailing 24 hours ending at the selected as-of time.
+
+A bounded run measures the actual completed decisions in each slice and
+stores the sample with its pre-slice reference band. Its journal and
+stderr name each `YIELD` flag. `ao status --yield` reads the latest such
+sample from the last 24 hours when available. Yield flags diagnose changes
+in conversion. Run and status exit behavior continues to follow the existing
+budget, stall, and andon rules.

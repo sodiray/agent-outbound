@@ -853,8 +853,12 @@ const FieldCheckPredicateSchema = z.object({
   conditions: z.array(FieldCheckConditionSchema).default([]),
 }).partial({ match: true, conditions: true });
 
+const PassRateBandSchema = z.tuple([z.number().min(0).max(1), z.number().min(0).max(1)])
+  .refine(([lo, hi]) => lo <= hi, 'pass_rate lower bound must not exceed the upper bound.');
+
 const PipelineWhenFields = {
   when: FieldCheckPredicateSchema.strict().optional(),
+  expect: z.object({ pass_rate: PassRateBandSchema }).strict().optional(),
 };
 
 const ReviewPresentationSchema = z.object({

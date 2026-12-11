@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { withoutYieldExpectation } from '../lib/subpipelines.js';
 import { executeStepBatch } from './step-executor.js';
 import { getRecordById, ensureRecordColumns, upsertRecord } from '../runtime/db.js';
 import { readToolCatalog } from '../lib/tool-catalog.js';
@@ -71,7 +72,7 @@ const advanceTurn = async ({ db, listDir, config, turn, block }: { db: any; list
     const current = getRecordById({ db, id: recordId });
     if (!current) return;
     const scopedId = `${text(block.id)}:${turn.turn_index}:${stepId}`;
-    const scopedStep = { ...step, id: scopedId };
+    const scopedStep = { ...withoutYieldExpectation(step), id: scopedId };
     const mcp = text(step.kind) === 'action' ? await getMcpClient() : undefined;
     const result = (await executeStepBatch({ db, listDir, config, aiConfig: config.ai || {}, mcp, toolCatalog: readToolCatalog(listDir) }, scopedStep, scopedId, [{ ...current, _ao_turn_id: turnId }])).get(recordId);
     const after = getRecordById({ db, id: recordId }) || current;

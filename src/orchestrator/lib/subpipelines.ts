@@ -65,12 +65,18 @@ const namespacedChildSteps = (subpipeline: PipelineConfigStep) => {
   });
 };
 
-export const flattenPipelineSteps = (config: unknown): PipelineConfigStep[] => asPipeline(config)
+export const withoutYieldExpectation = (step: PipelineConfigStep): PipelineConfigStep => {
+  if (!Object.hasOwn(step, 'expect')) return step;
+  const { expect: _expect, ...executable } = step;
+  return executable;
+};
+
+export const flattenPipelineSteps = (config: unknown, { includeExpect = false } = {}): PipelineConfigStep[] => asPipeline(config)
   .flatMap((step) => (
     text(step?.kind) === SUBPIPELINE_KIND
       ? namespacedChildSteps(step)
       : [step]
-  ));
+  )).map((step) => includeExpect ? step : withoutYieldExpectation(step));
 
 export const stepSubpipelineName = (step: unknown) => (
   text((step as Record<string, unknown>)?.[SUBPIPELINE_SCOPE_FIELD])

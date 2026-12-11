@@ -1,3 +1,4 @@
+import { countYieldDecision, hasYieldContracts } from './yield-contracts.js';
 import { canaryState, configDigest, ensureFactorySchema, enterStation, leaveStation, persistRefusal, refusalCode, refusalSummary, terminalArrival } from './factory-line.js';
 import { randomUUID } from 'node:crypto';
 import { readConfig } from '../lib/config.js';
@@ -1096,6 +1097,7 @@ export const runPipelineDataflow = async ({
     const rawSteps: any[] = flattenPipelineSteps(config).filter((step) => String(step?.kind || '') !== 'on_event');
   const db = openListDb({ listDir, readonly: dryRun });
   const factory = config.canary;
+  const yieldSample = factoryAdmission && hasYieldContracts(config) ? new Map<string, { passed: number; rejected: number }>() : null;
   const digest = factory && !dryRun ? configDigest(listDir) : '';
   let runId = '';
   try {
@@ -1825,6 +1827,11 @@ export const runPipelineDataflow = async ({
             : outcome.executed === false || isSkippedWhenOutcome(outcome) ? 'skipped'
               : outcome.passed ? 'passed' : 'rejected';
           leaveStation(db, recordId, step.id, clockIso(clock), stationOutcome);
+          if (yieldSample && stationOutcome !== 'skipped' && !outcome.errored && countYieldDecision(reason)) {
+            const tally = yieldSample.get(step.id) ?? { passed: 0, rejected: 0 };
+            tally[stationOutcome] += 1;
+            yieldSample.set(step.id, tally);
+          }
         }
         return persisted;
       },
@@ -1927,7 +1934,10 @@ export const runPipelineDataflow = async ({
       status: factoryExit ? 'error' : pipelineRunTerminalStatus(summary),
       message: pipelineRunTerminalMessage(summary),
     });
-    return factory ? { ...summary, refusals, factory_exit: factoryExit ? 1 : 0 } : summary;
+    return factory ? {
+      ...summary, refusals, factory_exit: factoryExit ? 1 : 0,
+      ...(yieldSample ? { yield_sample: Object.fromEntries(yieldSample) } : {}),
+    } : summary;
   } catch (error) {
     // Process-level failure: mark the run terminal so it does not stick as running.
     if (runId) {
