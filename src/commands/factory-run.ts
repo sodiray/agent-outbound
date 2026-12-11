@@ -22,6 +22,8 @@ type Id = { _row_id: string };
 type Status = ReturnType<typeof statusCommand>;
 export type RunSupervision = {
   walletInterval: number;
+  acquire: () => Promise<void>;
+  release: () => Promise<void>;
   checkpoint: () => { reason: string; detail: string } | null;
   slice: (ready: number) => void;
   waitForWallet: (detail: string) => Promise<void>;
@@ -190,13 +192,15 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
 
   const execute = () => withCommandEnvironment(commandEnv, async () => {
     assertFactoryRunning(listDir, config.canary);
-    const cohort = filter ? read((db) => new Set(filterRecordsForCanary(db.prepare(
+    const readCohort = () => filter ? read((db) => new Set(filterRecordsForCanary(db.prepare(
       `SELECT records._row_id FROM records WHERE (${filter})`,
     ).all() as Id[], isolation).map(({ _row_id }) => _row_id))) : null;
-    const cohortReceipt = cohort ? { where: filter, count: cohort.size } : null;
-    const cohortLine = cohortReceipt ? ` · cohort: ${filter.replaceAll('\n', '\\n').replaceAll('\r', '\\r')} (${cohortReceipt.count})` : '';
+    const selection = { cohort:readCohort() };
+    const cohortReceipt = () => selection.cohort ? { where:filter,count:selection.cohort.size } : null;
+    const cohortLine = () => selection.cohort
+      ? ` · cohort: ${filter.replaceAll('\n', '\\n').replaceAll('\r', '\\r')} (${selection.cohort.size})` : '';
     const since = new Date().toISOString();
-    const observation = { finish: observeFactoryRun(listDir, runId) };
+    const observation: { finish?: () => void } = { finish: observeFactoryRun(listDir, runId) };
     try {
       const db = openListDb({ listDir, readonly: false });
       try {
@@ -207,7 +211,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
       const snapshot = startSnapshot();
       const state = { ready: 0, already_ready: snapshot.ready, considered: 0, reserved: 0, spent: 0, slices: 0 };
       if (preparation.dormant_actions.length) progress(`Dormant outbound actions: ${preparation.dormant_actions.join(', ')}\n`);
-      line({ event: 'start', preparation, target: until, already_ready: snapshot.ready, ...(cohortReceipt ? { cohort: cohortReceipt } : {}) });
+      line({ event: 'start', preparation, target: until, already_ready: snapshot.ready, ...(selection.cohort ? { cohort:cohortReceipt() } : {}) });
       const attempted = new Set<string>();
       const priorCategories = new Set<string>();
       const recordRefusal = (refusal: RunRefusal) => {
@@ -221,7 +225,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         if (refusal) recordRefusal(refusal);
         if (reason === 'no_candidates') {
           if (!state.slices) progress(`+0 ready this run (${state.ready}/${until}) · ${state.already_ready} already ready\n`);
-          progress(`Nothing to do: no eligible candidates remain.${cohortLine}\n`);
+          progress(`Nothing to do: no eligible candidates remain.${cohortLine()}\n`);
         }
         const exit = reason === 'target' || reason === 'no_candidates' ? 0 : 1;
         line({ event: 'stop', reason, detail, exit, ...state });
@@ -245,16 +249,30 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
           const refusal = preflight(activeBoard,accounted,estimate);
           if (!refusal) {
             if (waiting.active) {
-              observation.finish = observeFactoryRun(listDir,runId);
-              line({ event:'wallet_ready' });
+              await supervision?.acquire();
+              const afterLock = checkpoint();
+              if (afterLock) return { stopped:complete(afterLock.reason,undefined,afterLock.detail) };
+              selection.cohort=readCohort();
+              observation.finish=observeFactoryRun(listDir,runId);
+              line({ event:'wallet_ready', cohort:cohortReceipt() });
               supervision?.walletReady();
+              return { reselect:true };
             }
             return { admitted:true };
           }
-          if (!supervision || refusal.code !== 'wallet_floor') return { stopped:complete('budget_preflight',refusal) };
+          if (!supervision || refusal.code !== 'wallet_floor') {
+            if (waiting.active) {
+              await supervision?.acquire();
+              const afterLock = checkpoint();
+              if (afterLock) return { stopped:complete(afterLock.reason,undefined,afterLock.detail) };
+            }
+            return { stopped:complete('budget_preflight',refusal) };
+          }
           if (!waiting.active) {
             recordRefusal(refusal);
-            observation.finish();
+            observation.finish?.();
+            observation.finish=undefined;
+            await supervision.release();
             waiting.active = true;
           }
           line({ event:'wallet_wait', detail:refusal.detail });
@@ -265,13 +283,14 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         const interrupt = checkpoint();
         if (interrupt) return complete(interrupt.reason, undefined, interrupt.detail);
         const size = Math.min(policy.slice_rows, maxRows - state.considered, until - state.ready);
-        const existing = backlog(attempted, size, cohort);
+        const existing = backlog(attempted, size, selection.cohort);
         const short = size - existing.length;
         const toSource = canSource ? short : 0;
         if (!existing.length && !toSource) return complete('no_candidates');
         const estimate = estimateFor(existing, toSource, toSource ? policy.source_max_usd : 0);
         const admission = await admit(estimate.estimate_usd);
         if (admission.stopped) return admission.stopped;
+        if (admission.reselect) continue;
         state.slices += 1;
         line({ event: 'admission', slice: state.slices, ...estimate, rows: existing.length + toSource });
         const sourced = toSource ? await runSourcing({ listDir, limit: toSource }) : null;
@@ -286,13 +305,13 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
           const reasons = Object.entries(deferred.categories).map(([category, count]) =>
             count === deferred.count ? category : `${category}: ${count}`).join(', ');
           const suffix = deferred.count ? ` · deferred: ${deferred.count} (${reasons})` : '';
-          const summary_line = `Slice ${state.slices}: +${arrivals.length} ready this run (${state.ready}/${until}) · ${state.already_ready} already ready${cohortLine}${suffix}`;
+          const summary_line = `Slice ${state.slices}: +${arrivals.length} ready this run (${state.ready}/${until}) · ${state.already_ready} already ready${cohortLine()}${suffix}`;
           const sample = pipeline && 'yield_sample' in pipeline ? pipeline.yield_sample : undefined;
           const fresh = Object.entries(sample ?? {}).filter(([, counts]) => counts.passed + counts.rejected > 0)
             .map(([step, counts]) => `${step} ${counts.passed + counts.rejected}`);
           line({ event: 'slice', slice: state.slices, sourced: sourced?.inserted_total ?? 0, target: until, pipeline, deferred,
             candidate_ids: scope.map(({ _row_id }) => _row_id), ready_delta: arrivals.length,
-            summary_line, ...(cohortReceipt ? { cohort: cohortReceipt } : {}), board: current.sections, ...(yields.length ? { yield: yields } : {}), ...state });
+            summary_line, ...(selection.cohort ? { cohort:cohortReceipt() } : {}), board: current.sections, ...(yields.length ? { yield: yields } : {}), ...state });
           supervision?.slice(arrivals.length);
           progress(`${summary_line}\n${fresh.length ? `fresh: ${fresh.join(' · ')}\n` : ''}`);
           for (const row of yields.filter((entry) => entry.flag !== null)) {
@@ -329,6 +348,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
           const afterSourcing = await admit(repriced.estimate_usd);
           line({ event: 'pipeline_admission', slice: state.slices, ...repriced, rows: exactRows.length, admitted: !afterSourcing.stopped });
           if (afterSourcing.stopped) return afterSourcing.stopped;
+          if (afterSourcing.reselect) continue;
         }
         for (const row of scope) attempted.add(row._row_id);
         const yieldFrom = new Date().toISOString();
@@ -386,7 +406,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
       const interrupt = checkpoint();
       return interrupt ? complete(interrupt.reason,undefined,interrupt.detail) : complete(state.ready >= until ? 'target' : 'max_rows');
     } finally {
-      observation.finish();
+      observation.finish?.();
     }
   });
   return (supervision ? execute() : withFactoryQueue(`lane:${listDir}`,execute)).catch((error: Error) => {

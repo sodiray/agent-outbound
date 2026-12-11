@@ -307,9 +307,12 @@ confirmed Monid billing and unsettled-at-provider estimates separately.
 Open shared and native reservations count against the same lane share
 once. The ledger's AO-spend cache represents native model cost only.
 
-A keep-alive run retains the lane queue while waiting on a wallet and holds
-the same tranche account and original reservations. The wallet check
-reuses real preflight and suspends the stall clock until admission clears.
+A keep-alive run releases the lane and legacy writer locks during wallet
+waits and between completed tranches. It keeps a separate supervisor
+identity, the tranche account and original reservations. Reacquisition
+waits for active writers. After wallet recovery the supervisor rereads
+the original predicate and performs fresh preflight before admitting work.
+The wallet wait suspends the stall clock.
 Each target starts a tranche with a fresh ledger run tag bounded by the
 per-run cap and the same live daily share. Row limits remain hard bounds
 for a tranche. No eligible candidates ends with a cohort-exhausted receipt.

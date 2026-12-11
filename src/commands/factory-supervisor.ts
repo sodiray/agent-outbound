@@ -1,3 +1,4 @@
+import { supervisorLaneLease } from './factory-supervisor-lock.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readConfig } from '../orchestrator/lib/config.js';
 import { canaryState, configDigest, hasFactoryTable } from '../orchestrator/pipeline/factory-line.js';
@@ -37,11 +38,12 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
   const stop = () => stopSignal.abort();
   for (const signal of signals) process.on(signal, stop);
   try {
-    return await withFactoryQueue(`lane:${listDir}`, async () => {
+    return await withFactoryQueue(`supervisor:${listDir}`, async () => {
       const state: SupervisorState = { pid:process.pid, started_at:timestamp(), phase:'running', slices:0, runs:0, ready:0, total };
+      const lease: { current: Awaited<ReturnType<typeof supervisorLaneLease>> } = { current:null };
       const update = (patch: Partial<SupervisorState>) => {
         Object.assign(state, patch);
-        writeSupervisor(listDir,state);
+        writeSupervisor(listDir,state,lease.current?.owner);
       };
       const finish = (reason: string, detail?: string, exit = 1) => {
         update({ phase:exit === 0 ? 'complete' : 'stopped', ended_at:timestamp(), waiting_since:undefined, reason, detail });
@@ -51,6 +53,7 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
       };
       const checkpoint = () => {
         if (stopSignal.signal.aborted) return {reason:'interrupted',detail:'Operator signal received.'};
+        if (lease.current && !lease.current.valid()) return {reason:'lock_lost',detail:'The lane lease ended unexpectedly.'};
         if (configDigest(listDir) !== digest) return {reason:'config_drift',detail:'The lane config changed during supervision.'};
         const db = openListDb({listDir,readonly:true});
         try {
@@ -61,23 +64,46 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
           return last ? {reason:'canary_fail',detail:`Canary batch ${last.seq} failed. A named decision is required.`} : null;
         } finally {db.close();}
       };
+      const wait = async (ms: number) => {
+        try { await sleep(ms,undefined,{signal:stopSignal.signal}); }
+        catch (error) { if (!stopSignal.signal.aborted) throw error; }
+      };
+      const release = async () => {
+        const previous = lease.current;
+        lease.current = null;
+        if (previous) await previous.release();
+      };
+      const acquire = async () => {
+        while (!lease.current && !stopSignal.signal.aborted) {
+          lease.current = await supervisorLaneLease(listDir);
+          if (lease.current) {
+            update({ phase:'running', detail:undefined });
+            break;
+          }
+          update({ phase:'waiting_lane', detail:'Another lane writer holds the lock.' });
+          args.progress('waiting for lane lock · another writer is active\n');
+          await wait(walletInterval);
+        }
+      };
       update({});
       try {
         for (;;) {
           const judgement = checkpoint();
           if (judgement) return finish(judgement.reason,judgement.detail,judgement.reason === 'interrupted' ? 130 : 1);
           if (state.ready >= total) return finish('until_total',undefined,0);
+          await acquire();
+          const beforeRun = checkpoint();
+          if (beforeRun) return finish(beforeRun.reason,beforeRun.detail,beforeRun.reason==='interrupted' ? 130 : 1);
           update({runs:state.runs+1});
           const result = await factoryRunCommand({
             ...args, list:listDir, budget:runCap, until:Math.min(args.until,total-state.ready),
             supervision:{
-              checkpoint, walletInterval,
+              checkpoint, walletInterval, acquire, release,
               slice:(ready) => update({slices:state.slices+1,ready:state.ready+ready}),
               waitForWallet:async (detail) => {
                 update({phase:'waiting_wallet',waiting_since:state.waiting_since ?? timestamp(),detail});
                 args.progress(`waiting on wallet since ${state.waiting_since} · ${detail}\n`);
-                try {await sleep(walletInterval,undefined,{signal:stopSignal.signal});}
-                catch (error) {if (!stopSignal.signal.aborted) throw error;}
+                await wait(walletInterval);
               },
               walletReady: () => {
                 update({phase:'running',waiting_since:undefined,detail:undefined});
@@ -85,12 +111,19 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
               },
             },
           });
-          if (result.stop === 'target') continue;
+          if (result.stop === 'target') {
+            await release();
+            update({});
+            if (state.ready < total) await wait(100);
+            continue;
+          }
           if (result.stop === 'no_candidates') return finish('cohort_exhausted',undefined,0);
           return finish(result.refusal_code ?? result.stop,result.detail,result.stop === 'interrupted' ? 130 : 1);
         }
       } catch (error) {
         return finish('error',error instanceof Error ? error.message : String(error));
+      } finally {
+        await release();
       }
     });
   } finally {

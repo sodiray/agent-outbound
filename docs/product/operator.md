@@ -204,10 +204,12 @@ In the Mission workspace, `plans/.ao-lock.<lane>` protects that lane's installs,
 ## Keep a bounded factory run active
 
 `ao run LIST --keep-alive --until 25 ready --until-total 100 --run-cap-usd 10 --where SQL`
-keeps the lane lock until the target, exhaustion or a judgment stop.
+holds the lane lock while it works. It yields the lock during wallet waits
+and between completed runs so sourcing can proceed.
 `--max-rows` and the dollar cap apply to each bounded run. The daily lane
 share still applies across all runs. The supervisor waits for wallet
-funding without spending or resetting the current run's cap. Use
+funding without spending or resetting the current run's cap. It waits
+for any active source pass to finish, then reselects within the same SQL scope. Use
 `--wallet-interval SECONDS` to change the 60-second poll interval.
 `ao status LIST --supervisor` shows the process, progress and stop reason.
 Review canaries during an active supervisor. After a failed canary, use

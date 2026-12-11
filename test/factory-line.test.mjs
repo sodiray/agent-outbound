@@ -885,9 +885,9 @@ test('keep-alive resumes the same wallet-gated run and starts fresh tranches to 
     t.after(() => {if (child.exitCode === null) child.kill('SIGTERM');});
     return {child,done,output};
   };
-  const waiting = async ({child,output}) => {
+  const waiting = async ({child,output}, message = 'waiting on wallet since') => {
     for (const _ of Array.from({length:160})) {
-      if (output.stderr.includes('waiting on wallet since')) return;
+      if (output.stderr.includes(message)) return;
       if (child.exitCode !== null) break;
       await sleep(25);
     }
@@ -895,14 +895,39 @@ test('keep-alive resumes the same wallet-gated run and starts fresh tranches to 
   };
   const status = (list) => JSON.parse(command(list,'status',list,'--supervisor','--json').stdout).supervisor.rows[0];
 
-  const list = fixture(t,[step],sample(2));
+  const list = fixture(t,[step],sample(1));
   settings(list); wallet(list,0);
   const running = start(list);
   await waiting(running);
   assert.equal(status(list).phase,'waiting_wallet');
   assert.equal(status(list).slices,0);
   assert.match(command(list,'status',list).stdout,/supervisor alive since .* waiting on wallet since/);
-  wallet(list,1);
+  const source = spawn(process.execPath,['--input-type=module','-e',`
+    import { withFactoryQueue } from '${new URL('../dist/orchestrator/runtime/factory-queue.js',import.meta.url)}';
+    import { openListDb, upsertRecord } from '${new URL('../dist/orchestrator/runtime/db.js',import.meta.url)}';
+    const listDir = process.argv[1];
+    await withFactoryQueue('lane:'+listDir, async () => {
+      const db = openListDb({listDir,readonly:false});
+      upsertRecord({db,row:{_row_id:'sourced-while-waiting',business_name:'Independent Source'}});
+      upsertRecord({db,row:{_row_id:'out-of-scope-source',business_name:'Outside frozen predicate'}});
+      db.close();
+      console.log('source holds lane');
+      process.stdin.resume();
+      await new Promise((resolve) => process.stdin.once('end',resolve));
+    });
+  `,list],{env:{...process.env,AO_GLOBAL_ROOT:join(list,'global')}});
+  const sourced = new Promise((resolve,reject) => {
+    source.stdout.once('data',resolve);
+    source.once('error',reject);
+    source.once('exit',(code) => {if (code) reject(new Error('Source did not acquire the lane.'));});
+  });
+  try {
+    assert.match(String(await sourced),/source holds lane/);
+    wallet(list,1);
+    await waiting(running,'waiting for lane lock');
+    assert.equal(status(list).phase,'waiting_lane');
+    assert.equal(status(list).slices,0);
+  } finally { source.stdin.end(); }
   const finished = await running.done;
   assert.equal(finished.status,0,finished.stdout+finished.stderr);
   const completed = JSON.parse(finished.stdout).result;
@@ -912,7 +937,9 @@ test('keep-alive resumes the same wallet-gated run and starts fresh tranches to 
   const journals = readdirSync(join(list,'.outbound/logs')).filter((f) => f.startsWith('factory-run-'));
   assert.equal(journals.length,2);
   const events=journals.flatMap((f)=>readFileSync(join(list,'.outbound/logs',f),'utf8').trim().split('\n').map(JSON.parse));
-  assert.equal(events.filter((row)=>row.event==='wallet_ready').length,1);
+  const resumed = events.filter((row)=>row.event==='wallet_ready');
+  assert.equal(resumed.length,1);
+  assert.equal(resumed[0].cohort.count,2);
   assert.equal(events.filter((row)=>row.event==='refusal' && row.code==='wallet_floor').length,1);
 
   const bad = fixture(t,[step],sample(2));
