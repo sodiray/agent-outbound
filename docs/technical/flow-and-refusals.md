@@ -306,3 +306,15 @@ costs with shared ledger bookings for the lane and local day. It shows
 confirmed Monid billing and unsettled-at-provider estimates separately.
 Open shared and native reservations count against the same lane share
 once. The ledger's AO-spend cache represents native model cost only.
+
+A keep-alive run retains the lane queue while waiting on a wallet and holds
+the same tranche account and original reservations. The wallet check
+reuses real preflight and suspends the stall clock until admission clears.
+Each target starts a tranche with a fresh ledger run tag bounded by the
+per-run cap and the same live daily share. Row limits remain hard bounds
+for a tranche. No eligible candidates ends with a cohort-exhausted receipt.
+A failed canary, andon, repeated mechanism, spend cap, config drift or
+operator signal stops the supervisor with its reason on the board. Only
+explicit canary review receipts may be written concurrently with an active
+supervisor under the Mission lane lock. An operator decision and a fresh
+invocation own any later restart.

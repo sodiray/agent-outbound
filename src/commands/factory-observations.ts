@@ -15,14 +15,14 @@ const runFile = (listDir: string) => join(getInternalDir(listDir), 'factory-run-
 const walletFile = (listDir: string) => join(getInternalDir(listDir), 'wallet-balances.json');
 const tenMinutes = 600_000;
 const readJson = (path: string): unknown => JSON.parse(readFileSync(path, 'utf8'));
-const readLocal = (path: string): unknown => {
+export const readLocal = (path: string): unknown => {
   try { return readJson(path); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return null;
   }
 };
-const atomicJson = (path: string, value: unknown) => {
+export const atomicJson = (path: string, value: unknown) => {
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temp, JSON.stringify(value) + '\n', { flag: 'wx', mode: 0o600 });
@@ -36,7 +36,7 @@ const object = (data: unknown): Record<string, unknown> =>
 const isoNow = () => new Date().toISOString();
 const when = (value: unknown) => typeof value === 'string' ? Date.parse(value) : Number.NaN;
 const money = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
-const alive = (pid: number) => {
+export const alive = (pid: number) => {
   try { process.kill(pid, 0); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
 };
@@ -125,7 +125,7 @@ const fetchers: Record<string, () => Promise<number>> = {
 };
 
 export const refreshWalletObservations = async (
-  listDir: string, requested: string[], observe = fetchers, clock = Date.now,
+  listDir: string, requested: string[], observe = fetchers, clock = Date.now, cacheMs = tenMinutes,
 ) => {
   const wallets = [...new Set(requested)].filter((wallet) => Object.hasOwn(observe, wallet));
   if (!wallets.length) return;
@@ -136,7 +136,7 @@ export const refreshWalletObservations = async (
     const updates = await Promise.all(wallets.map(async (wallet): Promise<WalletEntry[]> => {
       const latest = newest.find((entry) => entry.wallet === wallet);
       const checked = latest && ('observed_at' in latest ? latest.observed_at : latest.attempted_at);
-      if (checked && now - when(checked) < tenMinutes) return [];
+      if (checked && now - when(checked) < cacheMs) return [];
       try {
         const balance = await observe[wallet]();
         if (!money(balance)) throw new Error('Invalid wallet balance.');

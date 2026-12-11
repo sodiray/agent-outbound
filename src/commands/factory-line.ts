@@ -1,3 +1,4 @@
+import { readSupervisor, supervisorLine } from './factory-supervisor-state.js';
 import { factoryLedgerDay } from './factory-budget.js';
 import { readPendingToolOriginals, readRetryWindows } from '../orchestrator/pipeline/factory-tool-errors.js';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -117,6 +118,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
   try {
     const now = Date.parse(asOf);
     const run = factoryRunWindow(listDir, now);
+    const supervisor = readSupervisor(listDir, now);
     const hasStations = hasFactoryTable(db, 'stage_transitions');
     const observed = (hasStations ? db.prepare(`
       SELECT record_id,stage,entered_at,left_at,outcome,'observed' AS evidence FROM stage_transitions
@@ -224,6 +226,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       stalls: [...flags, ...backlog, { flag: 'FLOW', last_advanced: latestAdvance ?? null, since_advanced_min: latestAdvance ? minutes(now - Date.parse(latestAdvance)) : null }],
       yield: topics.includes('yield') ? yieldStatus(db, listDir, config, configDigest(listDir), asOf) : [],
       stage: [stageMetrics ?? { stage: selectedStage, waiting: null, evidence: 'unobserved' }, ...details, ...stageRefusals],
+      supervisor: supervisor ? [supervisor] : [],
       summary: [
         ...stationed.filter(({ stage }) => stepIds.some(({ id }) => id === stage))
           .map(({ stage, waiting, oldest_age_min }) => ({ station: stage, waiting_or_status: waiting, oldest_min: oldest_age_min })),
@@ -231,6 +234,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         { station: 'Flow', waiting_or_status: flags.length
           ? `${flags.at(-1)?.flag === 'ANDON' ? 'ANDON' : `STALL ${flags[0]?.stage}`}${flags.length > 1 ? ` (+${flags.length - 1})` : ''}`
           : backlog.length ? 'BACKLOG' : 'clear' },
+        ...(supervisor ? [{ station: 'Supervisor', waiting_or_status: supervisorLine(supervisor) }] : []),
         { station: 'Canary', waiting_or_status: 'confidence' in canary
           ? `c${canary.confidence} · ${Math.round(canary.fraction * 100)}% · next ${canary.next_in ?? '—'}` : 'off' },
       ],
@@ -243,7 +247,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
 };
 
 const defaultTopics = ['summary'];
-export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield'];
+export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor'];
 
 const statusDirectories = (list: string, all: boolean) => {
   const parent = resolveListDir(list || '.');
@@ -394,7 +398,11 @@ export const canaryCommand = ({ action, list, sequence, verdict, note, decision,
           released_records: new Set(members.map(({ record_id }) => record_id)).size, members, ...state };
       }
       if (action === 'resume') {
-        if (!canaryState(db, config.canary, now).stopped) throw new Error('The lane is not stopped.');
+        const supervisor = readSupervisor(listDir,Date.parse(now));
+        const supervisedFailure = supervisor?.phase === 'stopped' && supervisor.reason === 'canary_fail'
+          && Boolean(db.prepare(`SELECT 1 FROM canary_batches WHERE verdict='fail'
+            AND seq>COALESCE((SELECT MAX(through_seq) FROM canary_decisions),0) LIMIT 1`).get());
+        if (!canaryState(db, config.canary, now).stopped && !supervisedFailure) throw new Error('The lane is not stopped.');
         db.prepare(`
           INSERT INTO canary_decisions(through_seq,decision,decided_by,decided_at)
           SELECT COALESCE(MAX(seq),0),?,?,? FROM canary_batches WHERE reviewed_at IS NOT NULL AND verdict IN ('pass','fail')

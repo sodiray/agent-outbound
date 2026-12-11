@@ -1,0 +1,99 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+import { readConfig } from '../orchestrator/lib/config.js';
+import { canaryState, configDigest, hasFactoryTable } from '../orchestrator/pipeline/factory-line.js';
+import { assertListAccessForMutation } from '../orchestrator/policy/canary-isolation.js';
+import { openListDb } from '../orchestrator/runtime/db.js';
+import { withFactoryQueue } from '../orchestrator/runtime/factory-queue.js';
+import { getDbPath, resolveListDir } from '../orchestrator/runtime/paths.js';
+import { existsSync } from 'node:fs';
+import { factoryRunCommand } from './factory-run.js';
+import { writeSupervisor, type SupervisorState } from './factory-supervisor-state.js';
+
+type RunArgs = Omit<Parameters<typeof factoryRunCommand>[0], 'budget' | 'supervision'>;
+const timestamp = () => new Date().toISOString();
+const signals = ['SIGTERM','SIGINT','SIGHUP'] as const;
+
+export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...args }: RunArgs & {
+  total: number; runCap: number; walletInterval: number;
+}) => {
+  if (![args.until, args.maxRows, total].every((number) => Number.isSafeInteger(number) && number > 0)
+    || !Number.isFinite(runCap) || runCap <= 0 || !Number.isFinite(walletInterval) || walletInterval < 1 || walletInterval > 3_600_000) {
+    throw new Error('Use positive --until, --until-total, --run-cap-usd, --max-rows and a wallet interval of at most one hour.');
+  }
+  if (process.env.AGENCY_SPEND_LEDGER === '1'
+    && (process.env.AGENCY_SPEND_RUN_TAG?.trim() || process.env.AGENCY_SPEND_RUN_BUDGET_USD?.trim())) {
+    throw new Error('Keep-alive requires fresh run tags. Remove the preassigned single-run ledger authority.');
+  }
+  const listDir = resolveListDir(args.list);
+  assertListAccessForMutation(listDir);
+  const {config, errors} = readConfig(listDir);
+  if (errors.length) throw new Error(errors.join('; '));
+  if (!config.canary || !config.factory_run || !existsSync(getDbPath(listDir))) {
+    throw new Error('Keep-alive requires an existing lane and its canary and factory_run policy.');
+  }
+  const policy = config.canary;
+  const digest = configDigest(listDir);
+  const stopSignal = new AbortController();
+  const stop = () => stopSignal.abort();
+  for (const signal of signals) process.on(signal, stop);
+  try {
+    return await withFactoryQueue(`lane:${listDir}`, async () => {
+      const state: SupervisorState = { pid:process.pid, started_at:timestamp(), phase:'running', slices:0, runs:0, ready:0, total };
+      const update = (patch: Partial<SupervisorState>) => {
+        Object.assign(state, patch);
+        writeSupervisor(listDir,state);
+      };
+      const finish = (reason: string, detail?: string, exit = 1) => {
+        update({ phase:exit === 0 ? 'complete' : 'stopped', ended_at:timestamp(), waiting_since:undefined, reason, detail });
+        args.progress(reason === 'cohort_exhausted' ? 'cohort exhausted: 0 pending\n'
+          : `supervisor ${state.phase}: ${reason}${detail ? ` · ${detail}` : ''}\n`);
+        return { ...state, stop:reason, exit };
+      };
+      const checkpoint = () => {
+        if (stopSignal.signal.aborted) return {reason:'interrupted',detail:'Operator signal received.'};
+        if (configDigest(listDir) !== digest) return {reason:'config_drift',detail:'The lane config changed during supervision.'};
+        const db = openListDb({listDir,readonly:true});
+        try {
+          if (!hasFactoryTable(db,'canary_batches')) return null;
+          if (canaryState(db,policy,timestamp()).stopped) return {reason:'andon',detail:'Two failing canary batches. A named decision is required.'};
+          const last = db.prepare(`SELECT seq FROM canary_batches WHERE verdict='fail'
+            AND seq>COALESCE((SELECT MAX(through_seq) FROM canary_decisions),0) ORDER BY seq LIMIT 1`).get() as {seq:number}|undefined;
+          return last ? {reason:'canary_fail',detail:`Canary batch ${last.seq} failed. A named decision is required.`} : null;
+        } finally {db.close();}
+      };
+      update({});
+      try {
+        for (;;) {
+          const judgement = checkpoint();
+          if (judgement) return finish(judgement.reason,judgement.detail,judgement.reason === 'interrupted' ? 130 : 1);
+          if (state.ready >= total) return finish('until_total',undefined,0);
+          update({runs:state.runs+1});
+          const result = await factoryRunCommand({
+            ...args, list:listDir, budget:runCap, until:Math.min(args.until,total-state.ready),
+            supervision:{
+              checkpoint, walletInterval,
+              slice:(ready) => update({slices:state.slices+1,ready:state.ready+ready}),
+              waitForWallet:async (detail) => {
+                update({phase:'waiting_wallet',waiting_since:state.waiting_since ?? timestamp(),detail});
+                args.progress(`waiting on wallet since ${state.waiting_since} · ${detail}\n`);
+                try {await sleep(walletInterval,undefined,{signal:stopSignal.signal});}
+                catch (error) {if (!stopSignal.signal.aborted) throw error;}
+              },
+              walletReady: () => {
+                update({phase:'running',waiting_since:undefined,detail:undefined});
+                args.progress('wallet floor cleared · resuming the same run\n');
+              },
+            },
+          });
+          if (result.stop === 'target') continue;
+          if (result.stop === 'no_candidates') return finish('cohort_exhausted',undefined,0);
+          return finish(result.refusal_code ?? result.stop,result.detail,result.stop === 'interrupted' ? 130 : 1);
+        }
+      } catch (error) {
+        return finish('error',error instanceof Error ? error.message : String(error));
+      }
+    });
+  } finally {
+    for (const signal of signals) process.off(signal,stop);
+  }
+};

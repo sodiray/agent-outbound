@@ -8,7 +8,7 @@ import { readWalletObservations, refreshWalletObservations } from '../dist/comma
 import { withFactoryQueue } from '../dist/orchestrator/runtime/factory-queue.js';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -848,6 +848,112 @@ test('bounded run attempts the most advanced 50 of 90 pending rows and counts on
   assert.match(reply.stderr, /Slice 5: \+5 ready this run \(25\/50\) · 56 already ready/);
   assert.match(reply.stderr, /^fresh: entry 10 · qualified 10 · decide 10$/m);
   assert.doesNotMatch(reply.stderr, /warming unused|\(0 fresh decisions\)/);
+});
+
+test('keep-alive resumes the same wallet-gated run and starts fresh tranches to the total', async (t) => {
+  const settings = (list,share=1) => {
+    const file = join(list,'outbound.yaml');
+    const config = JSON.parse(readFileSync(file,'utf8'));
+    writeFileSync(file,JSON.stringify({...config,factory_run:{slice_rows:1,source_max_usd:0,
+      default_row_estimate_usd:.02, daily_share_usd:share,wallets:['local'],contact_steps:['ready']}}));
+    const tool = join(list,'clear.mjs');
+    writeFileSync(tool, "console.log(JSON.stringify({done:'yes'}));");
+    writeFileSync(join(list,'mcp.json'),JSON.stringify({mcpServers:{fixture:{
+      type:'command',command:process.execPath,args:[tool],
+      tools:[{slug:'CLEAR',invoke:{argv:[],result:'stdout_json'}}],
+    }}}));
+  };
+  const step = {id:'ready',kind:'enrich',action:'tool_call',inputs:['business_name'],
+    tool:{server:'fixture',tools:['CLEAR'],effect:{class:'data_enrichment'}},
+    outputs:{done:{type:'string',description:'Fixture verdict'}},output_map:{done:'done'}};
+  const args = (list) => ['run',list,'--keep-alive','--until','1','ready','--until-total','2',
+    '--run-cap-usd','.05','--max-rows','5','--wallet-interval','.03','--where','rowid BETWEEN 1 AND 2'];
+  const wallet = (list,balance) => {
+    const file = join(list,'.outbound/wallet-balances.json');
+    writeFileSync(file+'.pending',JSON.stringify([{wallet:'local',balance_usd:balance,observed_at:new Date().toISOString()}]));
+    renameSync(file+'.pending',file);
+  };
+  const start = (list) => {
+    const child = spawn(process.execPath,[cli,...args(list)],{env:{...process.env,AO_GLOBAL_ROOT:join(list,'global')}});
+    const output = {stdout:'',stderr:''};
+    child.stdout.on('data',(chunk) => {output.stdout+=chunk;});
+    child.stderr.on('data',(chunk) => {output.stderr+=chunk;});
+    const done = new Promise((resolve,reject) => {
+      child.on('error',reject);
+      child.on('close',(status) => resolve({...output,status}));
+    });
+    t.after(() => {if (child.exitCode === null) child.kill('SIGTERM');});
+    return {child,done,output};
+  };
+  const waiting = async ({child,output}) => {
+    for (const _ of Array.from({length:160})) {
+      if (output.stderr.includes('waiting on wallet since')) return;
+      if (child.exitCode !== null) break;
+      await sleep(25);
+    }
+    assert.fail(output.stderr+output.stdout);
+  };
+  const status = (list) => JSON.parse(command(list,'status',list,'--supervisor','--json').stdout).supervisor.rows[0];
+
+  const list = fixture(t,[step],sample(2));
+  settings(list); wallet(list,0);
+  const running = start(list);
+  await waiting(running);
+  assert.equal(status(list).phase,'waiting_wallet');
+  assert.equal(status(list).slices,0);
+  assert.match(command(list,'status',list).stdout,/supervisor alive since .* waiting on wallet since/);
+  wallet(list,1);
+  const finished = await running.done;
+  assert.equal(finished.status,0,finished.stdout+finished.stderr);
+  const completed = JSON.parse(finished.stdout).result;
+  assert.deepEqual([completed.stop,completed.ready,completed.runs,completed.slices],['until_total',2,2,2]);
+  assert.match(finished.stderr,/wallet floor cleared · resuming the same run/);
+  assert.equal(status(list).phase,'complete');
+  const journals = readdirSync(join(list,'.outbound/logs')).filter((f) => f.startsWith('factory-run-'));
+  assert.equal(journals.length,2);
+  const events=journals.flatMap((f)=>readFileSync(join(list,'.outbound/logs',f),'utf8').trim().split('\n').map(JSON.parse));
+  assert.equal(events.filter((row)=>row.event==='wallet_ready').length,1);
+  assert.equal(events.filter((row)=>row.event==='refusal' && row.code==='wallet_floor').length,1);
+
+  const bad = fixture(t,[step],sample(2));
+  settings(bad); wallet(bad,0);
+  const stopped = start(bad);
+  await waiting(stopped);
+  const db = openListDb({listDir:bad,readonly:false});
+  db.prepare(`INSERT INTO canary_batches(lane,seq,config_sha,created_at,size,through_transition,pass_floor)
+    VALUES ('fixture',1,'fixture',?,1,1,.8)`).run(new Date().toISOString());
+  db.close();
+  const failed = command(bad,'canary','review',bad,'1','--verdict','fail','--note','class: fixture mismatch');
+  assert.equal(failed.status,0,failed.stdout+failed.stderr);
+  const hard = await stopped.done;
+  assert.equal(hard.status,1);
+  assert.equal(status(bad).reason,'canary_fail');
+  assert.match(command(bad,'status',bad).stdout,/supervisor stopped: canary_fail.*Canary batch 1 failed/);
+  wallet(bad,1);
+  assert.equal(command(bad,...args(bad)).status,1);
+  assert.equal(command(bad,'canary','resume',bad,'--decision','fixture decision').status,0);
+  assert.equal(command(bad,...args(bad)).status,0);
+
+  const cap = fixture(t,[step],sample(2));
+  settings(cap,.001);
+  const refused = command(cap,...args(cap));
+  assert.equal(refused.status,1,refused.stdout+refused.stderr);
+  assert.equal(status(cap).reason,'spend_cap');
+  assert.doesNotMatch(refused.stderr,/waiting on wallet/);
+
+  const exhausted = fixture(t,[step],sample(1));
+  settings(exhausted); wallet(exhausted,1);
+  const noCandidates = command(exhausted,...args(exhausted));
+  assert.equal(noCandidates.status,0,noCandidates.stdout+noCandidates.stderr);
+  assert.match(noCandidates.stderr,/cohort exhausted: 0 pending/);
+
+  const signalLane = fixture(t,[step],sample(2));
+  settings(signalLane); wallet(signalLane,0);
+  const interrupted = start(signalLane);
+  await waiting(interrupted);
+  interrupted.child.kill('SIGTERM');
+  assert.equal((await interrupted.done).status,130);
+  assert.equal(status(signalLane).reason,'interrupted');
 });
 
 test('a bounded run admits classified ownership and physically fences a dormant handoff', (t) => {

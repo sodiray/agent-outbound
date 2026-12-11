@@ -158,6 +158,7 @@ import { closeMcpClient } from './orchestrator/runtime/mcp.js';
 import { startServeMode } from './serve.js';
 import { getDbPath, getServePidPath, getServePortPath, resolveListDir } from './orchestrator/runtime/paths.js';
 import { factoryRunCommand } from './commands/factory-run.js';
+import { superviseFactoryRun } from './commands/factory-supervisor.js';
 import { lineageMarkdown } from './commands/lineage.js';
 import { withdrawCommand } from './commands/withdraw.js';
 import { canaryCommand, fullStatusTopics, refreshStatusWallets, statusCommand, statusMarkdown } from './commands/factory-line.js';
@@ -402,8 +403,9 @@ const printHelp = () => {
   process.stdout.write(`  remove <list> --where SQL\n`);
   process.stdout.write(`  remove <list> --keep-top N [--sort-by COLUMN]\n`);
   process.stdout.write(`  run <list> --until N ready --budget USD [--max-rows N] [--where SQL]\n`);
+  process.stdout.write(`  run <list> --keep-alive --until N ready --until-total N --run-cap-usd USD [--wallet-interval SECONDS] [--max-rows N] [--where SQL]\n`);
   process.stdout.write(`  withdraw <list> --since-batch SEQ [--from-step ID] [--dry-run|--yes]\n`);
-  process.stdout.write(`  status <list> [--all] [--stages|--refusals|--spend|--wallets|--canary|--stalls|--yield|--full] [--stage ID] [--since 1h] [--as-of ISO] [--md|--json]\n`);
+  process.stdout.write(`  status <list> [--all] [--stages|--refusals|--spend|--wallets|--canary|--stalls|--yield|--supervisor|--full] [--stage ID] [--since 1h] [--as-of ISO] [--md|--json]\n`);
   process.stdout.write(`  canary list|show|review|resume|void <list> [SEQ] [--include-void] [--from-seq N --through-seq M] [--verdict pass|fail] [--note TEXT] [--decision TEXT] [--reviewer NAME]\n  canary show <list> SEQ [--json]\n`);
   process.stdout.write(`  canary baseline <list> [--legacy-ids FILE --through ISO]\n`);
   process.stdout.write(`  pipeline <list> [--where SQL] [--limit N] [--dry-run] [--sample N] [--concurrency N] [--rerun-step ID]\n`);
@@ -2113,6 +2115,25 @@ const run = async () => {
     const maxRows = consumeFlag(argv, '--max-rows', '');
     const scoped = argv.includes('--where');
     const where = consumeFlag(argv, '--where', '');
+    const keepAlive = hasFlag(argv,'--keep-alive');
+    const hasSupervisorFlags = ['--until-total','--run-cap-usd','--wallet-interval'].some((flag) => argv.includes(flag));
+    const total = consumeFlag(argv,'--until-total','');
+    const runCap = consumeFlag(argv,'--run-cap-usd','');
+    const walletInterval = consumeFlag(argv,'--wallet-interval','60');
+    if (hasSupervisorFlags && !keepAlive) throw new Error('Supervisor flags require --keep-alive.');
+    if (keepAlive) {
+      if (scoped && !where.trim()) throw new Error('--where requires a SQL predicate.');
+      if (argv.shift() !== 'ready' || !until || !total || !runCap || budget) {
+        throw new Error('Use --keep-alive --until N ready --until-total N --run-cap-usd USD.');
+      }
+      const write = out();
+      const result = await superviseFactoryRun({list,where,until:Number(until),total:Number(total),runCap:Number(runCap),
+        maxRows:maxRows ? Number(maxRows) : Math.max(1000,Number(until)),walletInterval:Number(walletInterval)*1000,
+        progress:(text) => process.stderr.write(text)});
+      process.exitCode = result.exit;
+      write(result);
+      return;
+    }
     if (until || budget || maxRows || scoped) {
       if (scoped && !where.trim()) throw new Error('--where requires a SQL predicate.');
       if (argv[0] !== 'ready' || !until || !budget) throw new Error('Use --until N ready --budget USD.');

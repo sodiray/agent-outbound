@@ -201,6 +201,18 @@ In the Mission workspace, `plans/.ao-lock.<lane>` protects that lane's installs,
 - `ao withdraw <lane> --since-batch <seq>` changes readiness for the selected lineage. Preview with `--dry-run` and confirm changes with `--yes`.
 - `ao run <lane> --until <N> ready --budget <usd>` operates the stations within the run's bounds. The agent reads the board, inspects sampled records and handles escalations. AO advances individual records. Add `--where SQL` to work only a cohort of existing records. The slice prints the predicate and its starting match count. A scoped run leaves sourcing to a separate command.
 
+## Keep a bounded factory run active
+
+`ao run LIST --keep-alive --until 25 ready --until-total 100 --run-cap-usd 10 --where SQL`
+keeps the lane lock until the target, exhaustion or a judgment stop.
+`--max-rows` and the dollar cap apply to each bounded run. The daily lane
+share still applies across all runs. The supervisor waits for wallet
+funding without spending or resetting the current run's cap. Use
+`--wallet-interval SECONDS` to change the 60-second poll interval.
+`ao status LIST --supervisor` shows the process, progress and stop reason.
+Review canaries during an active supervisor. After a failed canary, use
+`canary resume --decision TEXT` to record the decision before restarting.
+
 ## Wake on a factory event
 
 Run `ao watch LIST CONDITION` in the background. Its exit is your wake-up.
