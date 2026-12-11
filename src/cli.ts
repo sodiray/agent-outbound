@@ -157,6 +157,9 @@ import { listDeepInfraModels } from './orchestrator/runtime/deepinfra.js';
 import { closeMcpClient } from './orchestrator/runtime/mcp.js';
 import { startServeMode } from './serve.js';
 import { getDbPath, getServePidPath, getServePortPath, resolveListDir } from './orchestrator/runtime/paths.js';
+import { factoryRunCommand } from './commands/factory-run.js';
+import { lineageMarkdown } from './commands/lineage.js';
+import { withdrawCommand } from './commands/withdraw.js';
 import { canaryCommand, fullStatusTopics, statusCommand, statusMarkdown } from './commands/factory-line.js';
 import { getEnv } from './orchestrator/runtime/env.js';
 import { AgentOutboundError, failureEnvelope, successEnvelope, toStructuredError } from './orchestrator/runtime/contract.js';
@@ -398,6 +401,8 @@ const printHelp = () => {
   process.stdout.write(`  remove <list> --row ROW_ID\n`);
   process.stdout.write(`  remove <list> --where SQL\n`);
   process.stdout.write(`  remove <list> --keep-top N [--sort-by COLUMN]\n`);
+  process.stdout.write(`  run <list> --until N ready --budget USD [--max-rows N]\n`);
+  process.stdout.write(`  withdraw <list> --since-batch SEQ [--from-step ID] [--dry-run|--yes]\n`);
   process.stdout.write(`  status <list> [--all] [--stages|--refusals|--spend|--wallets|--canary|--stalls|--yield|--full] [--stage ID] [--since 1h] [--as-of ISO] [--md|--json]\n`);
   process.stdout.write(`  canary list|show|review|resume <list> [SEQ] [--verdict pass|fail] [--note TEXT] [--decision TEXT] [--reviewer NAME]\n`);
   process.stdout.write(`  pipeline <list> [--where SQL] [--limit N] [--dry-run] [--sample N] [--concurrency N] [--rerun-step ID]\n`);
@@ -1872,11 +1877,13 @@ const run = async () => {
       const filePath = consumeFlag(argv, '--file', '');
       setResponseContext({ command: 'config validate', list });
       const delegated = await callServeAction('config_validate', { list, filePath }, list);
-      if (delegated) {
-        out()(delegated);
-        return;
+      const write = out();
+      const result = delegated || await configValidateCommand({ list, filePath });
+      if (result.divergences) {
+        process.stderr.write(lineageMarkdown(result.divergences));
+        if (!result.ok) process.exitCode = 1;
       }
-      out()(await configValidateCommand({ list, filePath }));
+      write(result);
       return;
     }
 
@@ -1988,6 +1995,19 @@ const run = async () => {
     return;
   }
 
+  if (command === 'withdraw') {
+    const list = String(argv.shift() || '');
+    const batch = Number(consumeFlag(argv, '--since-batch', ''));
+    const from = consumeFlag(argv, '--from-step', '');
+    const yes = hasFlag(argv, '--yes');
+    const dryRun = hasFlag(argv, '--dry-run');
+    const write = out();
+    write(await withdrawCommand({ list, batch, from, yes, dryRun, preview: ({ count, suppress, ids }) => {
+      process.stderr.write(`Withdraw ${count} records; suppress ${suppress} sent records.\n${ids.join('\n')}${ids.length ? '\n' : ''}`);
+    } }));
+    return;
+  }
+
   if (command === 'canary') {
     const action = String(argv.shift() || '');
     const list = String(argv.shift() || '');
@@ -2080,6 +2100,21 @@ const run = async () => {
 
   if (command === 'run') {
     const list = String(argv.shift() || '');
+    const until = consumeFlag(argv, '--until', '');
+    const budget = consumeFlag(argv, '--budget', '');
+    const maxRows = consumeFlag(argv, '--max-rows', '');
+    if (until || budget || maxRows) {
+      if (argv[0] !== 'ready' || !until || !budget) throw new Error('Use --until N ready --budget USD.');
+      argv.shift();
+      const write = out();
+      const result = await factoryRunCommand({
+        list, until: Number(until), budget: Number(budget), maxRows: maxRows ? Number(maxRows) : Math.max(1000, Number(until)),
+        progress: (text) => process.stderr.write(text),
+      });
+      process.exitCode = result.exit;
+      write(result);
+      return;
+    }
     const more = toNumber(consumeFlag(argv, '--more', '0'), 0);
     const delegated = await callServeAction('run', { list, more }, list);
     if (delegated) {

@@ -2359,6 +2359,18 @@ const ModelContextSchema = z.object({
 }).partial().default({});
 
 export const ConfigSchema = z.object({
+  factory_run: z.object({
+    slice_rows: z.number().int().positive().max(1000).default(25),
+    source_max_usd: z.number().finite().nonnegative(),
+    row_max_usd: z.number().finite().nonnegative(),
+    daily_share_usd: z.number().finite().nonnegative().optional(),
+    wallets: z.array(z.string().trim().min(1)).min(1),
+    wallet_max_age_minutes: z.number().positive().default(60),
+    contact_steps: z.array(z.string().trim().min(1)).min(1),
+    contact_gap_ms: z.number().int().nonnegative().max(60_000).default(0),
+  }).strict().optional(),
+  extends: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/).optional(),
+  justify: z.record(z.string().trim().min(1)).optional(),
   canary: z.object({
     confidence: z.number().int().min(0).max(10).default(0),
     batch_size: z.number().int().positive().default(5),

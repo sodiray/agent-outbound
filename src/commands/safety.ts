@@ -1,3 +1,4 @@
+import { validateLineage } from './lineage.js';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -242,12 +243,16 @@ export const configValidateCommand = async ({ list, filePath = '' }: { list: str
     ? (() => {
       const raw = readFileSync(filePath, 'utf8');
       const parsed = yaml.load(raw) || {};
-      return normalizeConfig(parsed, { listDir, recordFields, manualOverrideFields });
+      return { ...normalizeConfig(parsed, { listDir, recordFields, manualOverrideFields }), raw: parsed };
     })()
     : readConfig(listDir, { recordFields, manualOverrideFields });
   const errors = [...(Array.isArray(loaded?.errors) ? loaded.errors : [])];
   const warnings: string[] = [...(Array.isArray(loaded?.warnings) ? loaded.warnings : [])];
   const config = loaded?.config || {};
+  const hasLineage = typeof config.extends === 'string';
+  const lineage = validateLineage(listDir, loaded.raw || config);
+  errors.push(...lineage.errors);
+  warnings.push(...lineage.warnings);
   const valueFiles = inspectFieldCheckValueFiles({ config, listDir });
   errors.push(...valueFiles.map((valueFile) => valueFile.error).filter(Boolean));
   try {
@@ -278,13 +283,13 @@ export const configValidateCommand = async ({ list, filePath = '' }: { list: str
   }
 
   const refs = collectConfigToolRefs(config || {});
-  const connected = new Set((await listConnectedToolkits().catch(() => [] as string[])).map((item) => String(item || '').toUpperCase()));
+  const connected = new Set((!hasLineage ? await listConnectedToolkits().catch(() => [] as string[]) : []).map((item) => String(item || '').toUpperCase()));
   for (const ref of refs) {
     const toolkits = Array.isArray(ref?.spec?.toolkits) ? ref.spec.toolkits : [];
     for (const toolkit of toolkits) {
       const normalized = String(toolkit || '').toUpperCase();
       if (!normalized) continue;
-      if (!connected.has(normalized)) {
+      if (!hasLineage && !connected.has(normalized)) {
         warnings.push(`Toolkit "${normalized}" referenced by ${ref.path} is not connected.`);
       }
     }
@@ -295,6 +300,7 @@ export const configValidateCommand = async ({ list, filePath = '' }: { list: str
     errors,
     warnings,
     value_files: valueFiles,
+    ...(hasLineage ? { divergences: lineage.divergences } : {}),
   };
 };
 

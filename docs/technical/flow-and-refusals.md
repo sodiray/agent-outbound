@@ -118,3 +118,37 @@ completed pass cycle, with a ten-minute minimum. When the station has
 no pass, AO measures from the oldest waiting entry and uses the
 ten-minute floor. `ao status` exits nonzero for a stall or an andon stop,
 including when the requested sections omit those flags.
+
+## Lineage and withdrawal
+
+`extends: health` compares against the sibling `health/outbound.yaml` and
+its role or title lists in `lane.json`. It is a validation baseline.
+`ao config validate LIST` prints gate policy, predicate and role-list
+differences, with one key per difference. Enter an explanation in the
+child's top-level mapping, for example:
+
+```yaml
+extends: health
+justify:
+  pipeline.verify_contact_identity.when: This list uses a dedicated identity review stage.
+```
+
+Validation exits nonzero for unexplained differences. A gate whose inputs
+come only from producers that can skip under a different `when` receives a
+warning. Validation leaves the pipeline graph and record state alone.
+
+`ao withdraw LIST --since-batch SEQ --dry-run` prints the terminal records
+after the anchor's sampled window with that exact configuration digest.
+`--yes` applies the same selection, stamps the withdrawal batch and time,
+and makes the records ineligible. Existing disqualifications remain in
+effect. AO records native list and global suppressions for sent rows using
+`launched_at` or an active ID in the list's `instantly/sent-log.jsonl`.
+Receipts with `superseded_at` are excluded from send evidence. This command
+requires no campaign or mailbox access.
+
+`--from-step ID` re-evaluates the named station and its downstream graph
+for unsent withdrawn rows. Upstream writes, memo keys and pipeline evidence
+stay intact. Unsupported or external action steps fail preflight. A paused
+or rejected recheck retains the withdrawal hold or the new native gate
+decision. A completed, unsuppressed recheck can restore eligibility while
+retaining the causing batch.

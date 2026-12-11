@@ -1,3 +1,5 @@
+import { setTimeout as sleep } from 'node:timers/promises';
+import { withFactoryQueue } from '../dist/orchestrator/runtime/factory-queue.js';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -237,4 +239,161 @@ test('refusal recognition is closed and preserves ordinary terminal rejects', ()
     ['timed out waiting for contact lock', 'lock_wait'],
     ['Email address failed verification', undefined],
   ]) assert.equal(refusalCode(reason), code);
+});
+
+test('withdrawal previews 26 scoped terminals, needs yes, and preserves upstream evidence', async (t) => {
+  const gate = (id, depends_on = []) => ({
+    kind: 'filter', id, depends_on, type: 'field_check', inputs: ['business_name'],
+    conditions: [{ field: 'business_name', operator: 'is_not_empty' }],
+  });
+  const list = fixture(t, [gate('upstream'), gate('strict_email', ['upstream']), gate('final_gate', ['strict_email'])], sample(36));
+  await runPipelineDataflow({ listDir: list });
+  const args = ['withdraw', list, '--since-batch', '1', '--from-step', 'strict_email'];
+  const scan = JSON.parse(command(list, ...args, '--dry-run').stdout).result;
+  assert.equal(scan.count, 26);
+  assert.deepEqual(scan.steps, ['strict_email', 'final_gate']);
+  assert.equal(command(list, ...args).status, 1);
+  const [prior, active, superseded] = scan.ids;
+  mkdirSync(join(list, 'instantly'));
+  writeFileSync(join(list, 'instantly/sent-log.jsonl'), [
+    { row_id: active, email: 'sent@example.test' },
+    { row_id: superseded, email: 'old@example.test', superseded_at: '2026-12-11T00:00:00Z' },
+  ].map(JSON.stringify).join('\n'));
+  const db = openListDb({ listDir: list, readonly: false });
+  db.prepare('UPDATE records SET launched_at=?,contact_email=? WHERE _row_id=?')
+    .run('2026-12-11T00:00:00Z', 'launched@example.test', prior);
+  const protectedEvents = db.prepare("SELECT event_id FROM pipeline_events WHERE step_id='upstream' ORDER BY event_id")
+    .all().map(({ event_id }) => event_id);
+  db.close();
+  const result = command(list, ...args, '--yes');
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(JSON.parse(result.stdout).result.suppress, 2);
+  inspect(list, (db) => {
+    assert.equal(db.prepare('SELECT count(*) AS n FROM records').get().n, 36);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM records WHERE factory_withdrawn_batch=1').get().n, 26);
+    assert.equal(db.prepare('SELECT suppressed FROM records WHERE _row_id=?').get(active).suppressed, 1);
+    assert.equal(db.prepare('SELECT suppressed FROM records WHERE _row_id=?').get(superseded).suppressed, 0);
+    assert.equal(db.prepare('SELECT disqualified_at FROM records WHERE _row_id=?').get(superseded).disqualified_at, '');
+    assert.deepEqual(db.prepare("SELECT event_id FROM pipeline_events WHERE step_id='upstream' ORDER BY event_id")
+      .all().map(({ event_id }) => event_id), protectedEvents);
+  });
+});
+
+test('bounded run sources 50 ready through the native DAG and logs review and wallet refusals', (t) => {
+  const list = fixture(t, [], []);
+  const config = JSON.parse(readFileSync(join(list, 'outbound.yaml'), 'utf8'));
+  const cache = Array.from({ length: 55 }, (_, index) => ({
+    placeId: `local-maps-${index}`,
+    displayName: { text: index === 0 ? 'Review fixture' : `Local Maps ${index}` },
+    formattedAddress: `${index + 1} Example Street, Boise, ID`,
+  }));
+  writeFileSync(join(list, 'maps-cache.json'), JSON.stringify(cache));
+  writeFileSync(join(list, 'fixture-tools.mjs'), `
+    import { appendFileSync, readFileSync } from 'node:fs';
+    const name = process.argv[2];
+    appendFileSync(new URL('./fake.calls', import.meta.url), name + '\\n');
+    if (name === 'SOURCE') console.log(JSON.stringify({
+      results: JSON.parse(readFileSync(new URL('./maps-cache.json', import.meta.url), 'utf8')),
+    }));
+    else console.log(JSON.stringify({ mailbox: 'verified-fixture' }));
+  `);
+  writeFileSync(join(list, 'mcp.json'), JSON.stringify({
+    mcpServers: { fake: {
+      type: 'command', command: process.execPath, args: [join(list, 'fixture-tools.mjs')],
+      tools: ['SOURCE', 'CONTACT'].map((slug) => ({ slug, invoke: { argv: [slug], result: 'stdout_json' } })),
+    } },
+  }));
+  config.factory_run = { slice_rows: 25, source_max_usd: 0.001, row_max_usd: 0.001,
+    daily_share_usd: 1, wallets: ['local'], contact_steps: ['contact'] };
+  config.source = { strategies: [{
+    id: 'maps-cache', kind: 'keyword_geo', keywords: ['clinic'], geos: ['Boise, ID'],
+    max_results: 55, max_pages: 1, tool: { server: 'fake', tools: ['SOURCE'] },
+  }] };
+  config.pipeline = [
+    { id: 'qualify', kind: 'filter', type: 'field_check', inputs: ['business_name'],
+      conditions: [{ field: 'business_name', operator: 'is_not_empty' }] },
+    { id: 'review', kind: 'review', depends_on: ['qualify'],
+      when: { conditions: [{ field: 'business_name', operator: 'eq', value: 'Review fixture' }] } },
+    { id: 'contact', kind: 'enrich', action: 'tool_call', depends_on: ['review'], inputs: ['business_name'],
+      tool: { server: 'fake', tools: ['CONTACT'], effect: { class: 'data_lookup' } },
+      output_map: { mailbox: 'mailbox' }, outputs: { mailbox: { type: 'string', description: 'Fake mailbox' } } },
+    { id: 'verify', kind: 'filter', type: 'field_check', depends_on: ['contact'], inputs: ['mailbox'],
+      conditions: [{ field: 'mailbox', operator: 'eq', value: 'verified-fixture' }] },
+  ];
+  writeFileSync(join(list, 'outbound.yaml'), JSON.stringify(config));
+  const wallet = (balance_usd) => writeFileSync(join(list, '.outbound/wallet-balances.json'),
+    JSON.stringify([{ wallet: 'local', balance_usd, observed_at: new Date().toISOString() }]));
+  const args = ['run', list, '--until', '50', 'ready', '--budget', '0.20', '--max-rows', '55'];
+  wallet(0.001);
+  const denied = command(list, ...args);
+  assert.equal(denied.status, 1);
+  assert.match(denied.stderr, /refused:wallet_floor 1/);
+  assert.throws(() => readFileSync(join(list, 'fake.calls')), { code: 'ENOENT' });
+  const deniedLog = JSON.parse(denied.stdout).result.logfile;
+  assert.match(readFileSync(deniedLog, 'utf8'), /"code":"wallet_floor"/);
+  wallet(1);
+  const result = command(list, ...args);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const run = JSON.parse(result.stdout).result;
+  assert.equal(run.ready, 50);
+  assert.equal(run.considered, 51);
+  assert.equal(run.slices, 3);
+  const journal = readFileSync(run.logfile, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(journal.filter((entry) => entry.event === 'slice').length, 3);
+  assert.ok(journal.some((entry) => entry.event === 'refusal' && entry.code === 'review_hold'));
+  assert.match(result.stderr, /Slice 3: 50\/50 ready/);
+  assert.match(result.stderr, /refused:review_hold 1/);
+  const counters = readFileSync(join(list, 'fake.calls'), 'utf8').split('\n');
+  assert.equal(counters.filter((call) => call === 'CONTACT').length, 50);
+});
+
+
+test('contact batches from different lanes respect the shared FIFO and existing pacing floor', async () => {
+  const key = 'fixture-contacts-' + Date.now();
+  const order = [];
+  const state = { firstStart: 0, secondStart: 0 };
+  const first = withFactoryQueue(key, async () => {
+    order.push('food-start');
+    state.firstStart = Date.now();
+    await sleep(70);
+    order.push('food-done');
+  }, 150);
+  const second = withFactoryQueue(key, async () => {
+    state.secondStart = Date.now();
+    order.push('health');
+  });
+  const third = withFactoryQueue(key, async () => { order.push('mep'); });
+  await Promise.all([first, second, third]);
+  assert.deepEqual(order, ['food-start', 'food-done', 'health', 'mep']);
+  assert.ok(state.secondStart - state.firstStart >= 140);
+});
+
+test('lineage requires named justification and warns on a mismatched producer guard', (t) => {
+  const list = fixture(t, [], []);
+  const root = join(list, 'lineage');
+  mkdirSync(join(root, 'base'), { recursive: true });
+  mkdirSync(join(root, 'child'));
+  const when = { conditions: [{ field: 'business_name', operator: 'is_not_empty' }] };
+  const make = (guard) => [
+    { kind: 'enrich', id: 'identity', inputs: ['business_name'], when,
+      outputs: { verdict: { type: 'string', description: 'Test identity verdict' } } },
+    { kind: 'filter', id: 'gate', type: 'field_check', depends_on: ['identity'], inputs: ['verdict', 'business_name'],
+      conditions: [{ field: 'verdict', operator: 'eq', value: 'verified' }], ...guard },
+  ];
+  const common = { ai: { default_model: 'openai/gpt-4o-mini' } };
+  const child = join(root, 'child');
+  const db = openListDb({ listDir: child, readonly: false });
+  db.close();
+  writeFileSync(join(root, 'base/outbound.yaml'), JSON.stringify({ ...common, pipeline: make({ when }) }));
+  const file = join(child, 'outbound.yaml');
+  const config = { ...common, extends: 'base', pipeline: make({}) };
+  writeFileSync(file, JSON.stringify(config));
+  const blocked = command(list, 'config', 'validate', child);
+  assert.equal(blocked.status, 1, blocked.stderr + blocked.stdout);
+  assert.match(blocked.stderr, /pipeline.gate.when/);
+  assert.ok(JSON.parse(blocked.stdout).errors.some((error) => error.includes('Missing justify')));
+  writeFileSync(file, JSON.stringify({ ...config, justify: { 'pipeline.gate.when': 'Review the intentionally absent verdict.' } }));
+  const accepted = command(list, 'config', 'validate', child);
+  assert.equal(accepted.status, 0, accepted.stderr + accepted.stdout);
+  assert.ok(JSON.parse(accepted.stdout).warnings.some((warning) => warning.includes('the gate does not share')));
 });

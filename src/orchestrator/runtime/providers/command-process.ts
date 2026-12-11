@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { formatErrorMessage } from '../../lib/error-format.js';
 import { markProviderCallTimedOut } from '../../lib/provider-retry.js';
@@ -178,6 +179,10 @@ export type CommandOutput = {
   signal: NodeJS.Signals | null;
 };
 
+const commandEnvironment = new AsyncLocalStorage<Record<string, string>>();
+export const withCommandEnvironment = <T>(environment: Record<string, string>, work: () => Promise<T>) =>
+  commandEnvironment.run(environment, work);
+
 export type RunCommandOptions = {
   command: string;
   argv: string[];
@@ -217,7 +222,7 @@ const spawnAndReap = ({
 }: RunCommandOptions) => new Promise<CommandOutput>((resolve, reject) => {
   const child = spawn(command, argv, {
     cwd: cwd || undefined,
-    env: { ...process.env, ...env },
+    env: { ...process.env, ...env, ...commandEnvironment.getStore() },
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: usesProcessGroups,
   });

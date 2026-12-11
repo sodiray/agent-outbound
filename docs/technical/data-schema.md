@@ -344,3 +344,10 @@ Dropping a column is an explicit operator action — the tool will never drop a 
 | `records.config_sha` | Configuration digest recorded at terminal entry |
 
 A stage transition with no exit timestamp is open. A refusal stores one line of detail and a closed code. The terminal digest covers the bytes of `outbound.yaml`, `lane.json`, and `mcp.json` and anchors canary review and withdrawal.
+
+Withdrawal adds `records.factory_withdrawn_batch` and
+`records.factory_withdrawn_at` to the selected list. These fields retain the
+causing batch and time after a successful recheck. List and global
+suppression entries use the existing registries. The shared scratch or
+configured AO global root stores factory run tickets and pacing in
+`factory-queue.sqlite`, separate from all list databases.

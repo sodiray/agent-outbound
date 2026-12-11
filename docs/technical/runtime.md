@@ -723,3 +723,57 @@ Env files: `~/.agent-outbound/env` for global settings; `<list>/.env.local` for 
 `ao run` checks the lane share and wallet headroom before starting and advances bounded slices until the target, budget, stall or canary stop. It prints a status board for every slice and uses fair shared provider admission. A stage stalls when it has work waiting and sees no advancement for more than five median cycles, with a ten-minute minimum.
 
 In opted-in lanes, an empty pipeline selection or refusal produces a non-zero exit and a reason. The status command exits non-zero on a stall or two consecutive failed canaries. Other lanes retain their existing pipeline behavior. See [flow and refusals](flow-and-refusals.md).
+
+### Bounded run policy
+
+`ao run LIST --until N ready --budget USD [--max-rows N]` requires the
+list's `canary` and `factory_run` blocks. The target counts in-play
+terminal records under the current configuration. Pending canary batches
+are available for inspection through `ao canary list`. Existing `ao run
+--more` keeps its usual behavior.
+
+```yaml
+factory_run:
+  slice_rows: 25
+  source_max_usd: 0.01
+  row_max_usd: 0.04
+  daily_share_usd: 15
+  wallets: [model-provider, contact-provider]
+  wallet_max_age_minutes: 60
+  contact_steps: [find_contact, verify_email]
+  contact_gap_ms: 0
+```
+
+Use upper bounds for a full source pass and all attempts on a pipeline
+row. The runner reserves the whole slice against the operator budget, lane
+share and timestamped wallet observations before any source or pipeline
+call. The lane share comes from the enabled agency ledger when configured,
+otherwise from `daily_share_usd`. The run keeps its estimated admissions
+reserved through completion and stops when it cannot afford another slice.
+Agency command tools also inherit the run budget and tag through the
+existing ledger admission contract. Existing tagged authority remains
+bound to its original tag and the tighter budget. Other deployments need
+their tools to honor the declared upper bounds.
+
+The per-list FIFO admits one run session. The shared contact FIFO serializes
+listed contact batches across sessions using the same `AO_GLOBAL_ROOT`.
+Ticket cleanup waits for the owning process to exit. The shared queue
+honors the prior pacing floor and the requested minimum gap. The tools'
+own provider pacing remains effective. Source and local pipeline steps
+outside `contact_steps` do not take the contact queue.
+
+The controller processes existing eligible work and sources the shortfall
+through the native source runner. Each exact slice goes through the
+native preparation DAG, including qualification, contact and verification.
+Configured transmitting or external-action graphs fail before source
+starts. Outstanding review, suppression, already committed records and
+known or ambiguous contact attempts stay out of automatic backlog intake.
+A run stops at target, budget, row limit, exhaustion, a refusal needing
+attention, STALL or andon. Each admitted slice and recorded refusal appears
+in stderr and the list's `.outbound/logs/factory-run-*.jsonl` journal. The
+default overall row cap is the larger of 1,000 and the requested target.
+
+The agency `shared/tools/contact-pipeline.sh` remains installed during
+cutover. Retire its use when the lead approves a quiet migration in which
+every contact caller uses the same AO queue root, supported scope and live
+ledger. Keep the existing FIFO for legacy callers until they are drained.

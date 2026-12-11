@@ -817,7 +817,29 @@ const hasActiveReviewVerdict = ({ db, recordId, stepId }: { db: any; recordId: s
   LIMIT 1
 `).get(recordId, stepId, stepId));
 
+export const hasUnapprovedPipelineReview = ({ db, recordId, reviewIds }: {
+  db: any; recordId: string; reviewIds: string[];
+}) => reviewIds.some((stepId) => hasAwaitingReviewEvent({ db, recordId, stepId })
+  && !hasActiveReviewVerdict({ db, recordId, stepId }));
+
 type KeepDirective = { keepAll: boolean; keepSteps: Set<string> };
+
+export const withdrawalSteps = (config: unknown, from: string) => {
+  const all = buildSteps({ steps: flattenPipelineSteps(config).filter((step) => step.kind !== 'on_event') });
+  if (!all.some((step) => step.id === from)) throw new Error(`Unknown withdrawal step "${from}".`);
+  const affected = new Set([from]);
+  const expand = () => {
+    const extra = all.filter((step) => !affected.has(step.id) && step.deps.some((dep) => affected.has(dep)));
+    for (const step of extra) affected.add(step.id);
+    if (extra.length) expand();
+  };
+  expand();
+  const rerun = all.filter((step) => affected.has(step.id));
+  if (rerun.some((step) => !step.executable || mustRemainResolvedForever(step) || step.kind === 'action')) {
+    throw new Error('Withdrawal recheck includes an external action, permanent step or unsupported step.');
+  }
+  return rerun.map(({ id }) => id);
+};
 
 const initializeResolved = ({
   db,
@@ -1026,6 +1048,8 @@ export const runPipelineDataflow = async ({
   force = false,
   reapply = false,
   rerunSteps = [],
+  withdrawal,
+  factoryAdmission,
   concurrency,
   clock,
 }: {
@@ -1037,6 +1061,8 @@ export const runPipelineDataflow = async ({
   force?: boolean;
   reapply?: boolean;
   rerunSteps?: string[];
+  withdrawal?: { batch: number; from: string };
+  factoryAdmission?: <T>(stepId: string, load: () => Promise<T>) => Promise<T>;
   concurrency?: number;
   clock?: PipelineClock;
 }) => {
@@ -1083,8 +1109,11 @@ export const runPipelineDataflow = async ({
     // Non-critical generate stays deferred unless AO_RUN_GENERATE=1 or run_in_pipeline.
     // Fixture mode still includes the full generate graph for deterministic dry runs.
     const declaredSteps = buildSteps({ db, steps: rawSteps });
-    const steps = selectDataflowSteps(declaredSteps);
-    const deferredSteps = declaredSteps.filter((step) => !steps.some((selected) => selected.id === step.id));
+    const repeat = withdrawal ? new Set(withdrawalSteps(config, withdrawal.from)) : null;
+    const steps = repeat
+      ? declaredSteps.filter(({ id }) => repeat.has(id))
+      : selectDataflowSteps(declaredSteps);
+    const deferredSteps = repeat ? [] : declaredSteps.filter((step) => !steps.some((selected) => selected.id === step.id));
     // Select canary-allowed in-play set FIRST. A declared contact writer must
     // run before reachability reconciliation: an unreachable record can carry
     // the field or provider result that repairs its delivery state.
@@ -1111,13 +1140,17 @@ export const runPipelineDataflow = async ({
         const cached = readStaleness({ db, recordId: getRecordRowId(record), stepId: filterStalenessStepId(step.id) });
         return !isFilterDefFresh({ cached, stepConfig: step.step, listDir, record });
       });
-    const requestedRows = [
+    const requestedRows = withdrawal ? db.prepare(`
+      SELECT * FROM records WHERE factory_withdrawn_batch=? AND disqualified_gate='@withdrawn'
+        AND lower(trim(CAST(COALESCE(suppressed,0) AS TEXT))) IN ('','0','false','no','off')
+        AND (${where || '1'})
+    `).all(withdrawal.batch) : [
       ...readInPlayRows({ db, where, limit: 0, includeOptedOut: true }),
       ...reexamineDropped,
     ].filter((record, index, all) => all.findIndex((candidate) => getRecordRowId(candidate) === getRecordRowId(record)) === index);
     const inPlayRows = requestedRows.filter((record) => String(record.sequence_status || '').trim().toLowerCase() !== 'opted_out');
     const canaryRows = filterRecordsForCanary(inPlayRows, canaryConfig);
-    const reachesContacts = canRepairReachability(steps);
+    const reachesContacts = Boolean(withdrawal) || canRepairReachability(steps);
     const reconciledRows = reachesContacts
       ? canaryRows
       : canaryRows.flatMap((record) => {
@@ -1218,6 +1251,7 @@ export const runPipelineDataflow = async ({
       };
     }
     const overridesByRecord = overridesByRecordMap({ db });
+    const reviewIds = declaredSteps.filter(({ kind }) => kind === 'review').map(({ id }) => id);
 
     const largestBatch = largestBatchSize(steps);
     const globalConcurrency = Math.max(1, Math.floor(Number(concurrency || Math.max(10, largestBatch))));
@@ -1245,6 +1279,9 @@ export const runPipelineDataflow = async ({
       errors: unsupportedStepErrors(steps) as any[],
     };
     const resolvedByRecord = initializeResolved({ db, listDir, config, rows, steps, force, reapply, overridesByRecord });
+    if (repeat) for (const resolved of resolvedByRecord.values()) {
+      for (const id of repeat) resolved.delete(id);
+    }
     const skippedByRecord = readSkippedPipelineEvents({ db, recordIds: rows.map((row) => getRecordRowId(row)) });
     summary.skipped_passed = rows.reduce((total, row) => total + steps.filter((step) => (
       (step.kind === 'filter' || step.kind === 'exit')
@@ -1301,7 +1338,7 @@ export const runPipelineDataflow = async ({
       listDir,
       config,
       force,
-      rerunStepIds: new Set(rerunSteps.map((id) => String(id).trim()).filter(Boolean)),
+      rerunStepIds: repeat ?? new Set(rerunSteps.map((id) => String(id).trim()).filter(Boolean)),
       clock,
     });
     const loaders = new Map<string, ReturnType<typeof createBatchLoader<DataflowRecord, StepExecutionOutcome>>>();
@@ -1312,7 +1349,10 @@ export const runPipelineDataflow = async ({
         maxBatch: stepBatchSize(step.step),
         windowMs: stepBatchWindowMs(step.step),
         inFlight,
-        executor: async (batchRows) => executeStepBatch(await contextFor(step), step.step, step.id, batchRows),
+        executor: async (batchRows) => {
+          const execute = async () => executeStepBatch(await contextFor(step), step.step, step.id, batchRows);
+          return factoryAdmission ? factoryAdmission(step.id, execute) : execute();
+        },
         fallback: async (_record, cause) => ({ passed: false, errored: true, reason: formatErrorMessage(cause, 'batch_failed') }),
         onFlush: async (info) => {
           emitActivity({ event: 'batch_flush', phase: 'pipeline', step: step.id, size: info.size, reason: info.reason, wait_ms: info.wait_ms, exec_ms: info.exec_ms });
@@ -1759,7 +1799,7 @@ export const runPipelineDataflow = async ({
         if (factory) enterStation(db, getRecordRowId(record), step.id, clockIso(clock), digest);
         emitActivity({ event: 'step_start', phase: 'pipeline', step: step.id, kind: step.kind, rows: 1 });
         tickProgress(db, runId, { activeStep: step.id, stepIndex: step.index, stepTotal: steps.length, message: `${step.kind} · ${step.id}` });
-        const unchanged = unchangedGenerateOutcome({ db, listDir, config, step, record, force });
+        const unchanged = unchangedGenerateOutcome({ db, listDir, config, step, record, force: force || Boolean(repeat?.has(step.id)) });
         if (unchanged) return unchanged;
         return loaderFor(step, inFlight).load(record);
       },
@@ -1792,11 +1832,17 @@ export const runPipelineDataflow = async ({
         if (recordState.status.dropped) return;
         const recordId = getRecordRowId(recordState.record);
         if (recordState.pending.size || recordState.errored.size) return;
+        if ((factoryAdmission || withdrawal) && hasUnapprovedPipelineReview({ db, recordId, reviewIds })) return;
         const waiting = reasons.find(({ reason }) => reason === 'skipped:not_time_ready' || reason === 'skipped:not_scheduled');
         const unresolved = reasons.some(({ reason }) => !['skipped:already_resolved', 'skipped:not_applicable'].includes(reason));
         if (waiting) enterStation(db, recordId, waiting.step.id, clockIso(clock), digest);
         if (steps.length && !unresolved && steps.every((step) => recordState.resolved.has(step.id)
           || reasons.some(({ step: other, reason }) => other.id === step.id && reason === 'skipped:not_applicable'))) {
+          if (withdrawal) db.prepare(`
+            UPDATE records SET disqualified_at='', disqualified_gate='', disqualify_reason=''
+            WHERE _row_id=? AND factory_withdrawn_batch=? AND disqualified_gate='@withdrawn'
+              AND COALESCE(review_flagged_at,'')=''
+          `).run(recordId, withdrawal.batch);
           const inPlay = db.prepare(`
             SELECT 1 FROM records WHERE _row_id=? AND ${inPlayWhere()} AND sequence_status!='opted_out'
           `).get(recordId);
@@ -1833,7 +1879,7 @@ export const runPipelineDataflow = async ({
       await closeMcpClient();
     }));
 
-    if (reachesContacts) {
+    if (reachesContacts && !withdrawal) {
       // Reconcile only after all selected stages have had an opportunity to
       // change delivery facts. This preserves the existing park/re-entry model
       // without making an old unreachable snapshot a contact-writer veto.
@@ -1850,7 +1896,7 @@ export const runPipelineDataflow = async ({
       });
     }
 
-    await runEventTurns({
+    if (!withdrawal && !factoryAdmission) await runEventTurns({
       db,
       listDir,
       config,
