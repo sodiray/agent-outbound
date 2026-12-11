@@ -199,7 +199,7 @@ In the Mission workspace, `plans/.ao-lock.<lane>` protects that lane's installs,
 - `ao canary list <lane>`, `ao canary show <lane> <seq>`, and `ao canary review <lane> <seq> --verdict pass|fail` support sampling and review. Use `--note` to describe an isolated failure or a failure class. `ao canary resume <lane> --decision "..."` records the decision to resume.
 - `ao status <lane> --yield` shows the current sample against each configured or learned pass-rate band. A `YIELD` flag asks for review and leaves the line running.
 - `ao withdraw <lane> --since-batch <seq>` changes readiness for the selected lineage. Preview with `--dry-run` and confirm changes with `--yes`.
-- `ao run <lane> --until <N> ready --budget <usd>` operates the stations within the run's bounds. The agent reads the board, inspects sampled records and handles escalations. AO advances individual records.
+- `ao run <lane> --until <N> ready --budget <usd>` operates the stations within the run's bounds. The agent reads the board, inspects sampled records and handles escalations. AO advances individual records. Add `--where SQL` to work only a cohort of existing records. The slice prints the predicate and its starting match count. A scoped run leaves sourcing to a separate command.
 
 ## Wake on a factory event
 
@@ -207,7 +207,7 @@ Run `ao watch LIST CONDITION` in the background. Its exit is your wake-up.
 Use `next-canary`, `stall`, `andon`, `run-end`, `refusal` or `any`. For example,
 `ao watch home-health refusal --code wallet_floor --timeout 2h --json`
 returns a matching refusal since the active run started. Use `--since 1h`
-to look back an hour. A waiting canary is returned immediately with its
+to look back an hour. `any` ignores row deferrals and looks for lane-wide refusals since arm time unless you pass `--since`. Use `refusal --code monid_ack_pending` to inspect row custody. A waiting canary is returned immediately with its
 members and evidence. An idle lane's `run-end` returns its latest recorded
 stop, including the stop time. The default poll interval is five seconds,
 and `--interval` overrides it. Exit 0 means the condition matched, exit 2

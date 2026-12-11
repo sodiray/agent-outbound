@@ -14,7 +14,7 @@ export const refusalCodes = [
 ] as const;
 export type RefusalCode = typeof refusalCodes[number];
 export type Refusal = { code: RefusalCode; count: number; detail: string };
-export const isLaneRefusal = (code: RefusalCode) => ['spend_cap', 'wallet_floor', 'rate_limited', 'lock_wait'].includes(code);
+export const isLaneRefusal = (code: string) => ['spend_cap', 'wallet_floor', 'rate_limited', 'lock_wait'].includes(code);
 
 const denialPatterns: Record<RefusalCode, RegExp> = {
   spend_cap: /spend ledger: cap |spend_cap|budget_exceeded|(?:LLM(?: token)?|Tool) budget exceeded|budget ceiling exceeded|^skipped:enrichment_ceiling$/i,

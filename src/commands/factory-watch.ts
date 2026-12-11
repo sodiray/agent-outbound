@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { canaryFailurePair, hasFactoryTable, refusalCodes } from '../orchestrator/pipeline/factory-line.js';
+import { canaryFailurePair, hasFactoryTable, isLaneRefusal, refusalCodes } from '../orchestrator/pipeline/factory-line.js';
 import { getDbPath, getLogsDir, resolveListDir } from '../orchestrator/runtime/paths.js';
 import { canaryCommand, readFactoryRefusals, statusCommand, statusMarkdown } from './factory-line.js';
 import { factoryRunWindow } from './factory-observations.js';
@@ -29,7 +29,7 @@ const unlessMissing = <T>(read: () => T, fallback: T) => {
 };
 
 const byTime = (a: Hit, b: Hit) => Date.parse(a.at) - Date.parse(b.at);
-const journalHits = (listDir: string, since: number, want: (condition: Condition) => boolean, code: string): Hit[] => {
+const journalHits = (listDir: string, since: number, want: (condition: Condition) => boolean, acceptsRefusal: (code: string) => boolean): Hit[] => {
   const dir = getLogsDir(listDir);
   return unlessMissing(() => readdirSync(dir), []).flatMap((file) => {
     const runId = /^factory-run-([a-f0-9-]+)\.jsonl$/.exec(file)?.[1];
@@ -45,7 +45,7 @@ const journalHits = (listDir: string, since: number, want: (condition: Condition
       output.push({ condition: 'run-end', at: String(stop.at), result: { run: { ...stop, run_id: runId }, final_slice } });
     }
     if (want('refusal')) {
-      const refusal = notes.find((note) => note.event === 'refusal' && Date.parse(String(note.at)) >= since && (!code || note.code === code));
+      const refusal = notes.find((note) => note.event === 'refusal' && Date.parse(String(note.at)) >= since && acceptsRefusal(String(note.code)));
       if (refusal) output.push({ condition: 'refusal', at: String(refusal.at), result: { refusal } });
     }
     return output;
@@ -73,8 +73,11 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
   const active = window?.ended === null ? window : null;
   const refusalSince = since
     ? (/^\d{4}-\d{2}-\d{2}T/.test(since) ? Date.parse(since) : armed - measure(since, 1000))
-    : active?.started ?? armed;
+    : condition === 'any' ? armed : active?.started ?? armed;
   if (!Number.isFinite(refusalSince)) throw new Error('Invalid --since. Use an ISO timestamp or a duration such as 1h.');
+  const eligibleCodes = [...refusalCodes, 'tool_error'].filter((key) =>
+    (!code || code === key) && (condition !== 'any' || isLaneRefusal(key) || key === 'tool_error'));
+  const acceptsRefusal = (key: string) => eligibleCodes.some((entry) => entry === key);
   const refusalSinceIso = new Date(refusalSince).toISOString();
   const board = (flags: string[]) => statusCommand({ list: listDir, all: false, flags, asOf: '', since: '1h', stage: '' }).sections;
   const attempt = (): Hit | undefined => {
@@ -101,12 +104,12 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
             result: { stage: { ...flag, waiting: stage?.waiting ?? null } } });
         }
       }
-      if (want('refusal') && hasFactoryTable(db, 'refusals')) {
-        const refusal = db.prepare(`SELECT * FROM refusals WHERE julianday(occurred_at)>=julianday(?) AND (?='' OR code=?) ORDER BY julianday(occurred_at),id LIMIT 1`)
-          .get(refusalSinceIso, code, code) as Row | undefined;
+      if (want('refusal') && eligibleCodes.length && hasFactoryTable(db, 'refusals')) {
+        const refusal = db.prepare(`SELECT * FROM refusals WHERE julianday(occurred_at)>=julianday(?) AND code IN (${eligibleCodes.map(() => '?').join(',')}) ORDER BY julianday(occurred_at),id LIMIT 1`)
+          .get(refusalSinceIso, ...eligibleCodes) as Row | undefined;
         if (refusal) hits.push({ condition: 'refusal', at: String(refusal.occurred_at), result: { refusal } });
       }
-      if (want('refusal') && (!code || code === 'tool_error') && hasFactoryTable(db, 'factory_tool_stops')) {
+      if (want('refusal') && acceptsRefusal('tool_error') && hasFactoryTable(db, 'factory_tool_stops')) {
         const stop = db.prepare(`SELECT 'tool_error' AS code, step_id, count, detail, evidence, occurred_at, run_id
           FROM factory_tool_stops WHERE julianday(occurred_at)>=julianday(?) ORDER BY julianday(occurred_at),id LIMIT 1`).get(refusalSinceIso) as Row | undefined;
         if (stop) {
@@ -115,7 +118,7 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
             result:{refusal:{...fields,...JSON.parse(String(evidence))}}});
         }
       }
-      const journal = want('run-end') || want('refusal') ? journalHits(listDir, refusalSince, want, code) : [];
+      const journal = want('run-end') || want('refusal') ? journalHits(listDir, refusalSince, want, acceptsRefusal) : [];
       const stops = journal.filter((hit) => hit.condition === 'run-end').sort(byTime);
       hits.push(...journal.filter((hit) => hit.condition === 'refusal'));
       const stopped = stops.find((hit) => Date.parse(hit.at) >= (active?.started ?? armed) &&

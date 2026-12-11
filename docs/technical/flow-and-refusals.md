@@ -235,6 +235,13 @@ last good balance observation, without subtracting already reflected costs.
 Yield is `warming` until the slice has at least one canary batch of newly
 sourced rows and that step has enough fresh decisions.
 
+A bounded run with `--where` uses the same record predicate as
+`pipeline --where`. It freezes the matching, visible record IDs before
+admission and selects only eligible pending work within that set. Each
+slice reports the predicate and the initial membership count. All spend,
+readiness, and custody checks still apply. A scoped run skips sourcing
+and exits `no_candidates` when its work runs out.
+
 Run `ao watch LIST CONDITION` in the background. Its exit is your wake-up.
 The watcher opens SQLite read-only, retries busy or locked reads, and
 never calls a provider. `next-canary` uses the canary show payload.
@@ -248,7 +255,10 @@ reads persisted and preflight journal refusals since the active run's
 start, or since arm time for an idle lane. `--since` supplies an ISO
 timestamp or a duration such as `1h` for `refusal` and `any`. `any`
 names the earliest eligible current event, falling back to the latest
-recorded run stop when idle. Timeout returns the board with exit 2.
+recorded run stop when idle. Its refusal branch looks only for lane-wide
+refusals and systemic tool stops at or after arm time by default. An
+explicit `--since` extends that time window. The dedicated `refusal`
+condition can still display individual row deferrals. Timeout returns the board with exit 2.
 For a refusal, watch prints the same grouped rows as status for its
 matching code and time window. JSON also carries the triggering event.
 

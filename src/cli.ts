@@ -401,7 +401,7 @@ const printHelp = () => {
   process.stdout.write(`  remove <list> --row ROW_ID\n`);
   process.stdout.write(`  remove <list> --where SQL\n`);
   process.stdout.write(`  remove <list> --keep-top N [--sort-by COLUMN]\n`);
-  process.stdout.write(`  run <list> --until N ready --budget USD [--max-rows N]\n`);
+  process.stdout.write(`  run <list> --until N ready --budget USD [--max-rows N] [--where SQL]\n`);
   process.stdout.write(`  withdraw <list> --since-batch SEQ [--from-step ID] [--dry-run|--yes]\n`);
   process.stdout.write(`  status <list> [--all] [--stages|--refusals|--spend|--wallets|--canary|--stalls|--yield|--full] [--stage ID] [--since 1h] [--as-of ISO] [--md|--json]\n`);
   process.stdout.write(`  canary list|show|review|resume|void <list> [SEQ] [--include-void] [--from-seq N --through-seq M] [--verdict pass|fail] [--note TEXT] [--decision TEXT] [--reviewer NAME]\n  canary show <list> SEQ [--json]\n`);
@@ -2111,12 +2111,15 @@ const run = async () => {
     const until = consumeFlag(argv, '--until', '');
     const budget = consumeFlag(argv, '--budget', '');
     const maxRows = consumeFlag(argv, '--max-rows', '');
-    if (until || budget || maxRows) {
+    const scoped = argv.includes('--where');
+    const where = consumeFlag(argv, '--where', '');
+    if (until || budget || maxRows || scoped) {
+      if (scoped && !where.trim()) throw new Error('--where requires a SQL predicate.');
       if (argv[0] !== 'ready' || !until || !budget) throw new Error('Use --until N ready --budget USD.');
       argv.shift();
       const write = out();
       const result = await factoryRunCommand({
-        list, until: Number(until), budget: Number(budget), maxRows: maxRows ? Number(maxRows) : Math.max(1000, Number(until)),
+        list, where, until: Number(until), budget: Number(budget), maxRows: maxRows ? Number(maxRows) : Math.max(1000, Number(until)),
         progress: (text) => process.stderr.write(text),
       });
       process.exitCode = result.exit;

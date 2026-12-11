@@ -336,6 +336,45 @@ test('blocking watch returns a new journal refusal and the final active-run slic
   assert.equal(JSON.parse(late.stdout).result.run.run_id, 'abc123');
 });
 
+test('watch any skips row deferrals and stale refusals, while explicit watches can read them', async (t) => {
+  const list = fixture(t, [], [{ _row_id: 'pending' }]);
+  const log = join(list, '.outbound/logs/factory-run-abc125.jsonl');
+  const marker = join(list, '.outbound/factory-run-active.json');
+  const activeAt = new Date(Date.now() - 60_000).toISOString();
+  const older = new Date(Date.now() - 30_000).toISOString();
+  writeFileSync(marker, JSON.stringify({ started_at: activeAt, run_id: 'abc125', pid: process.pid }));
+  writeFileSync(log, JSON.stringify({ event:'refusal', code:'wallet_floor', detail:'old wallet', at:older }) + '\n');
+  const insert = (code, detail, at) => {
+    const db = openListDb({ listDir: list, readonly: false });
+    try {
+      ensureFactorySchema(db);
+      db.prepare("INSERT INTO refusals(record_id,step_id,code,detail,occurred_at,run_id) VALUES ('pending','contact',?,?,?,'abc125')")
+        .run(code, detail, at);
+    } finally { db.close(); }
+    appendFileSync(log, JSON.stringify({ event:'refusal',code,detail,at }) + '\n');
+  };
+  insert('monid_ack_pending','old row',older);
+  const rearmed = command(list,'watch',list,'any','--timeout','30ms','--json');
+  assert.equal(rearmed.status,2,rearmed.stderr + rearmed.stdout);
+  const replay = command(list,'watch',list,'any','--since',activeAt,'--timeout','30ms','--json');
+  assert.equal(JSON.parse(replay.stdout).result.refusal.code,'wallet_floor');
+  const explicit = command(list,'watch',list,'refusal','--code','monid_ack_pending','--timeout','30ms','--json');
+  assert.equal(JSON.parse(explicit.stdout).result.refusal.code,'monid_ack_pending');
+  const child = spawn(process.execPath,[cli,'watch',list,'any','--timeout','8s','--interval','20ms','--json']);
+  const done = new Promise((resolve,reject) => {
+    const captured = { out:'',err:'' };
+    child.stdout.on('data',(chunk) => { captured.out += chunk; });
+    child.stderr.on('data',(chunk) => { captured.err += chunk; });
+    child.on('error',reject);
+    child.on('close',(code) => code === 0 ? resolve(JSON.parse(captured.out)) : reject(new Error(captured.err + captured.out)));
+  });
+  await sleep(650);
+  insert('monid_lease_expired','new row',new Date().toISOString());
+  await sleep(100);
+  insert('wallet_floor','new wallet',new Date().toISOString());
+  assert.equal((await done).result.refusal.detail,'new wallet');
+});
+
 test('historical status counts real passes and parks, with observation priority and as-of fences', (t) => {
   const steps = [
     { kind: 'filter', id: 'gate', type: 'field_check', on_fail: 'drop', conditions: [] },
@@ -773,6 +812,47 @@ test('bounded run attempts the most advanced 50 of 90 pending rows and counts on
   assert.match(reply.stderr, /Slice 5: \+5 ready this run \(25\/50\) · 56 already ready/);
   assert.match(reply.stderr, /^fresh: entry 10 · qualified 10 · decide 10$/m);
   assert.doesNotMatch(reply.stderr, /warming unused|\(0 fresh decisions\)/);
+});
+
+test('bounded where selects only the existing cohort, with no sourcing or historic arrivals', (t) => {
+  const old = sample(8,'deep');
+  const recent = sample(3,'shallow');
+  const steps = [
+    { id:'clear', kind:'filter', type:'field_check', on_fail:'drop', inputs:['business_name'],
+      conditions:[{ field:'business_name',operator:'is_not_empty' }] },
+  ];
+  const list = fixture(t,steps,[...old,...recent]);
+  const file = join(list,'outbound.yaml');
+  const config = JSON.parse(readFileSync(file,'utf8'));
+  writeFileSync(file,JSON.stringify({ ...config, source:{ strategies:[{
+    id:'maps-cache',kind:'keyword_geo',keywords:['clinic'],geos:['Boise, ID'],
+    max_pages:1,max_results:3,tool:{ server:'forbidden-source',tools:['SOURCE'] },
+  }] }, factory_run:{ slice_rows:2, source_max_usd:1, default_row_estimate_usd:.01,
+    daily_share_usd:1, wallets:['local'], contact_steps:[] } }));
+  writeFileSync(join(list,'.outbound/wallet-balances.json'),JSON.stringify([
+    { wallet:'local', balance_usd:1, observed_at:new Date().toISOString() },
+  ]));
+  inspect(list,(db) => {
+    ensureFactorySchema(db);
+    terminalArrival(db,list,old[0]._row_id,policy,'old-config','2026-01-01T00:00:00.000Z');
+  });
+  const park = command(list,'override','drop',list,recent[2]._row_id,'--reason','parked cohort row');
+  assert.equal(park.status,0,park.stdout+park.stderr);
+  const args = ['run',list,'--until','50','ready','--budget','.10','--max-rows','3','--where'];
+  const result = command(list,...args,'rowid >= 9');
+  assert.equal(result.status,0,result.stderr+result.stdout);
+  const run = JSON.parse(result.stdout).result;
+  assert.deepEqual([run.stop,run.already_ready,run.ready,run.considered],['no_candidates',1,2,2]);
+  const slice = readFileSync(run.logfile,'utf8').trim().split('\n').map(JSON.parse).find(({ event }) => event === 'slice');
+  assert.equal(slice.sourced,0);
+  assert.deepEqual(slice.candidate_ids.sort(),recent.slice(0,2).map(({ _row_id }) => _row_id).sort());
+  assert.match(result.stderr,/cohort: rowid >= 9 \(3\)/);
+  const empty = command(list,...args,'rowid < 0');
+  assert.match(empty.stderr,/no eligible candidates.*cohort: rowid < 0 \(0\)/i);
+  assert.equal(empty.status,0,empty.stderr+empty.stdout);
+  const invalid = command(list,...args,'missing_cohort_column = 1');
+  assert.notEqual(invalid.status,0);
+  assert.match(invalid.stdout+invalid.stderr,/missing_cohort_column/);
 });
 
 test('a lane whose whole roster is ready exits successfully without wallet admission', (t) => {

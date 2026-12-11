@@ -31,8 +31,8 @@ const clearWhere = (db: ReturnType<typeof openListDb>) => {
   return '0';
 };
 
-export const factoryRunCommand = async ({ list, until, budget, maxRows, progress }: {
-  list: string; until: number; budget: number; maxRows: number; progress: (text: string) => void;
+export const factoryRunCommand = async ({ list, until, budget, maxRows, where = '', progress }: {
+  list: string; until: number; budget: number; maxRows: number; where?: string; progress: (text: string) => void;
 }) => {
   if (!Number.isSafeInteger(until) || until < 1 || money(budget) === null ||
       !Number.isSafeInteger(maxRows) || maxRows < 1) {
@@ -58,7 +58,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
     throw new Error('Bounded runs refuse an external-mutation tool.');
   }
   const isolation = assertListAccessForMutation(listDir);
-  const canSource = isolation.mode === 'off' && Boolean(config.source?.searches?.length || config.source?.strategies?.length);
+  const filter = where.trim();
+  const canSource = !filter && isolation.mode === 'off' && Boolean(config.source?.searches?.length || config.source?.strategies?.length);
   const digest = configDigest(listDir);
   const read = <T>(inspect: (db: ReturnType<typeof openListDb>) => T) => {
     const db = openListDb({ listDir, readonly: true });
@@ -71,7 +72,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
     through: hasFactoryTable(db, 'stage_transitions')
       ? (db.prepare('SELECT COALESCE(MAX(id),0) AS id FROM stage_transitions').get() as { id: number }).id : 0,
   }))());
-  const backlog = (attempted: Set<string>, count: number) => read((db) => {
+  const backlog = (attempted: Set<string>, count: number, cohort: Set<string> | null) => read((db) => {
     const fenced = hasFactoryTable(db, 'refusals') ? `AND NOT EXISTS (
       SELECT 1 FROM refusals f WHERE f.record_id=r._row_id
         AND f.code IN ('monid_ack_pending','monid_lease_expired')
@@ -95,7 +96,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
     const asOf = new Date().toISOString();
     const cooling = new Set([...readRetryWindows(db, asOf, stepIds), ...readPendingToolOriginals(db, asOf, stepIds)]
       .map(({ record_id }) => record_id));
-    const candidates = filterRecordsForCanary(rows.filter((row) => !attempted.has(row._row_id) && !cooling.has(row._row_id)), isolation)
+    const candidates = filterRecordsForCanary(rows.filter((row) => (!cohort || cohort.has(row._row_id)) && !attempted.has(row._row_id) && !cooling.has(row._row_id)), isolation)
       .filter(({ _row_id }) => !hasUnapprovedPipelineReview({ db, recordId: _row_id, reviewIds }));
     if (candidates.length < 2) return candidates;
     const scope = new Set(candidates.map(({ _row_id }) => _row_id));
@@ -182,6 +183,11 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
 
   return withFactoryQueue(`lane:${listDir}`, () => withCommandEnvironment(commandEnv, async () => {
     assertFactoryRunning(listDir, config.canary);
+    const cohort = filter ? read((db) => new Set(filterRecordsForCanary(db.prepare(
+      `SELECT records._row_id FROM records WHERE (${filter})`,
+    ).all() as Id[], isolation).map(({ _row_id }) => _row_id))) : null;
+    const cohortReceipt = cohort ? { where: filter, count: cohort.size } : null;
+    const cohortLine = cohortReceipt ? ` · cohort: ${filter.replaceAll('\n', '\\n').replaceAll('\r', '\\r')} (${cohortReceipt.count})` : '';
     const since = new Date().toISOString();
     const finish = observeFactoryRun(listDir, runId);
     try {
@@ -193,7 +199,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
       } finally { db.close(); }
       const snapshot = startSnapshot();
       const state = { ready: 0, already_ready: snapshot.ready, considered: 0, reserved: 0, spent: 0, slices: 0 };
-      line({ event: 'start', target: until, already_ready: snapshot.ready });
+      line({ event: 'start', target: until, already_ready: snapshot.ready, ...(cohortReceipt ? { cohort: cohortReceipt } : {}) });
       const attempted = new Set<string>();
       const priorCategories = new Set<string>();
       const complete = (reason: string, refusal?: { code: RefusalCode; detail: string }) => {
@@ -206,7 +212,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
         }
         if (reason === 'no_candidates') {
           if (!state.slices) progress(`+0 ready this run (${state.ready}/${until}) · ${state.already_ready} already ready\n`);
-          progress('Nothing to do: no eligible candidates remain.\n');
+          progress(`Nothing to do: no eligible candidates remain.${cohortLine}\n`);
         }
         const exit = reason === 'target' || reason === 'no_candidates' ? 0 : 1;
         line({ event: 'stop', reason, exit, ...state });
@@ -215,7 +221,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
       while (state.ready < until && state.considered < maxRows) {
         if (configDigest(listDir) !== digest) return complete('config_drift');
         const size = Math.min(policy.slice_rows, maxRows - state.considered, until - state.ready);
-        const existing = backlog(attempted, size);
+        const existing = backlog(attempted, size, cohort);
         const short = size - existing.length;
         const toSource = canSource ? short : 0;
         if (!existing.length && !toSource) return complete('no_candidates');
@@ -241,13 +247,13 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
           const reasons = Object.entries(deferred.categories).map(([category, count]) =>
             count === deferred.count ? category : `${category}: ${count}`).join(', ');
           const suffix = deferred.count ? ` · deferred: ${deferred.count} (${reasons})` : '';
-          const summary_line = `Slice ${state.slices}: +${arrivals.length} ready this run (${state.ready}/${until}) · ${state.already_ready} already ready${suffix}`;
+          const summary_line = `Slice ${state.slices}: +${arrivals.length} ready this run (${state.ready}/${until}) · ${state.already_ready} already ready${cohortLine}${suffix}`;
           const sample = pipeline && 'yield_sample' in pipeline ? pipeline.yield_sample : undefined;
           const fresh = Object.entries(sample ?? {}).filter(([, counts]) => counts.passed + counts.rejected > 0)
             .map(([step, counts]) => `${step} ${counts.passed + counts.rejected}`);
           line({ event: 'slice', slice: state.slices, sourced: sourced?.inserted_total ?? 0, target: until, pipeline, deferred,
             candidate_ids: scope.map(({ _row_id }) => _row_id), ready_delta: arrivals.length,
-            summary_line, board: current.sections, ...(yields.length ? { yield: yields } : {}), ...state });
+            summary_line, ...(cohortReceipt ? { cohort: cohortReceipt } : {}), board: current.sections, ...(yields.length ? { yield: yields } : {}), ...state });
           progress(`${summary_line}\n${fresh.length ? `fresh: ${fresh.join(' · ')}\n` : ''}`);
           for (const row of yields.filter((entry) => entry.flag !== null)) {
             const message = yieldLine(row);
