@@ -237,3 +237,10 @@ The stop has reason `tool_error` and records the affected step, distinct
 row counts by category, retryability and one cleaned sample. This makes
 the repeat or concentration visible in status and watch while allowing
 isolated origin outages to cool down without blocking other work.
+
+
+When the agency ledger is enabled, the spend board combines native AO
+costs with shared ledger bookings for the lane and local day. It shows
+confirmed Monid billing and unsettled-at-provider estimates separately.
+Open shared and native reservations count against the same lane share
+once. The ledger's AO-spend cache represents native model cost only.

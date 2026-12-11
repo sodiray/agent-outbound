@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { estimateFactorySlice, factorySliceSpend } from '../dist/commands/factory-budget.js';
 import { classifyToolFailure } from '../dist/orchestrator/pipeline/factory-tool-errors.js';
@@ -189,7 +190,7 @@ test('slice estimator uses local row medians, parent fallback, and actual spend 
   const inherited = estimateFactorySlice({ ...args, template, policy: { ...policy, cost_history: {} } });
   assert.equal(inherited.basis.steps[0].basis, 'template');
   assert.equal(inherited.estimate_usd,.20);
-  const spent = factorySliceSpend({ db,listDir:list,lane:'factory-fixture',day:at.slice(0,10),since:at });
+  const spent = factorySliceSpend({ db,listDir:list,lane:'factory-fixture',since:at });
   assert.ok(Math.abs(spent.actual_usd-.18)<1e-9);
   assert.equal(spent.open_usd,0);
 });
@@ -317,6 +318,58 @@ test('status uses the enabled agency share and local calendar day', (t) => {
   };
   assert.deepEqual(spend('1'), { day: '2026-12-10', timezone: 'America/Denver', spent_usd: 3, reserved_usd: 0, share_usd: 30 });
   assert.deepEqual(spend('0'), { day: '2026-12-11', timezone: 'UTC', spent_usd: 2, reserved_usd: 0, share_usd: null });
+  const dir = join(list, 'agency/shared/state');
+  mkdirSync(dir);
+  const ledger = new DatabaseSync(join(dir, 'spend.db'));
+  ledger.exec(`CREATE TABLE reservations (lane TEXT,day TEXT,provider TEXT,state TEXT,estimate_usd REAL,
+     billed_usd REAL,nominal_usd REAL,reserved_at TEXT,settled_at TEXT)`);
+  const add = ledger.prepare(`INSERT INTO reservations VALUES (?,'2026-12-10',?,'settled',?,?,?,
+    '2026-12-11T01:00:00Z',?)`);
+  add.run('factory-fixture','monid:anyapi',3,2.5,3,'2026-12-11T01:30:00Z');
+  add.run('factory-fixture','monid:hunterio',.5,null,.5,'2026-12-11T02:30:00Z');
+  add.run('factory-fixture','openrouter',2,1.5,2,'2026-12-11T02:30:00Z');
+  add.run('factory-fixture','monid:exa',.25,.2,.25,'2026-12-11T06:01:00Z');
+  add.run('another-lane','monid:exa',3,3,3,'2026-12-11T02:30:00Z');
+  ledger.close();
+  assert.deepEqual(spend('1'), {
+    day:'2026-12-10',timezone:'America/Denver',spent_usd:7.5,reserved_usd:.25,share_usd:30,
+    ao_spend_usd:3,ledger_billed_usd:4,ledger_unbilled_usd:.5,monid_billed_usd:2.5,monid_unbilled_usd:.5,ledger_requests:4,
+  });
+  assert.equal(spend('0').spent_usd,2);
+
+});
+
+test('explicit enrichment rerun overrides only its own when and previews the same selected work', (t) => {
+  const condition = { conditions: [{field:'business_name',operator:'is_empty'}] };
+  const steps = ['qualify','downstream'].map((id) => ({
+    id,kind:'enrich',action:'tool_call',inputs:['business_name'],when:condition,
+    tool:{server:'fake',tools:[id.toUpperCase()],effect:{class:'data_lookup'}},
+    output_map:{[id]:'verdict'},outputs:{[id]:{type:'string',description:'Fixture verdict'}},
+    ...(id==='downstream' ? {depends_on:['qualify']} : {}),
+  }));
+  const list=fixture(t,steps,[{_row_id:'chosen'},{_row_id:'other'}]);
+  const executable=join(list,'rerun.cjs');
+  writeFileSync(executable,"require('node:fs').appendFileSync('rerun.calls',process.argv[2]+'\\n'); console.log(JSON.stringify({verdict:'recomputed'}));");
+  writeFileSync(join(list,'mcp.json'),JSON.stringify({mcpServers:{fake:{
+    type:'command',command:process.execPath,args:[executable],cwd:list,
+    tools:steps.map(({id})=>({slug:id.toUpperCase(),input_schema:{type:'object'},invoke:{argv:[id],result:'stdout_json'}})),
+  }}}));
+  const scope=['pipeline',list,'--where',"_row_id='chosen'"];
+  const before=command(list,...scope,'--dry-run');
+  const dry=command(list,...scope,'--rerun-step','qualify','--dry-run');
+  assert.equal(before.status,0,before.stderr);
+  assert.equal(dry.status,0,dry.stderr);
+  const counts=(r)=>JSON.parse(r.stdout).result.pipeline;
+  assert.equal(counts(before)[0].would_enrich,0);
+  assert.equal(counts(dry)[0].would_enrich,1);
+  assert.equal(counts(dry)[1].would_enrich,0);
+  const result=command(list,...scope,'--rerun-step','qualify');
+  assert.equal(result.status,0,result.stderr+result.stdout);
+  assert.equal(readFileSync(join(list,'rerun.calls'),'utf8'),'qualify\n');
+  inspect(list,(db)=>{
+    assert.deepEqual(db.prepare("SELECT qualify,downstream FROM records WHERE _row_id='chosen'").get(),{qualify:'recomputed',downstream:null});
+    assert.equal(db.prepare("SELECT qualify FROM records WHERE _row_id='other'").get().qualify,null);
+  });
 });
 
 test('phase 3 samples disjoint batches at 10, 15, 20, 25 and 30, then decays, raises and stops', async (t) => {

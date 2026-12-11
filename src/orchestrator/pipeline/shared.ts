@@ -219,7 +219,8 @@ export const simulatePipeline = ({ db, listDir, config, steps, baseRows, force, 
     ));
 
     if (kind === 'enrich') {
-      const work = countEnrichWorkForStep({ db, listDir, step, stepId, rows: active, force: force || rerunSteps.includes(stepId) });
+      const explicit = rerunSteps.includes(stepId);
+      const work = countEnrichWorkForStep({ db, listDir, step, stepId, rows: active, force: force || explicit, forceWhen: explicit });
       const estCost = avgStepCostUsd({ db, stepId }) * work.would_enrich;
       state.estTotalCostUsd += estCost;
       state.stepReports.push({

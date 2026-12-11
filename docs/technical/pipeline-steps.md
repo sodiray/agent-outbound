@@ -2,7 +2,12 @@
 
 ## Re-runs, changed gates, and skipped dependencies
 
-Pipeline treats a paid or side-effecting tool call as resolved once it has a settled outcome. A later edit to its definition does not replay that call merely because the YAML changed. Its replay key is the resolved arguments actually sent to the tool: changing an `args_map` source with the same resolved value remains fresh, while changing a resolved argument replays that record. This applies to `data_enrichment`, `external_mutation`, `human_contact`, and a priced `data_lookup` tool effect. Set `rerun: true` on an enrich step or run `pipeline <list> --rerun-step ID` to deliberately replay it. `pipeline --dry-run` reports the resulting `would_enrich` count before any call is made.
+Pipeline treats a paid or side-effecting tool call as resolved once it has a settled outcome. A later edit to its definition does not replay that call merely because the YAML changed. Its replay key is the resolved arguments actually sent to the tool: changing an `args_map` source with the same resolved value remains fresh, while changing a resolved argument replays that record. This applies to `data_enrichment`, `external_mutation`, `human_contact`, and a priced `data_lookup` tool effect. Set `rerun: true` on an enrich step or run `pipeline <list> --rerun-step ID` to deliberately replay it. An explicit `--rerun-step ID` bypasses that enrichment step's
+memoization and `when` predicate for the selected rows. Its dependencies,
+required inputs, custody fences and budgets still apply. The rest of
+the pipeline follows its ordinary eligibility and freshness rules.
+`pipeline --dry-run --rerun-step ID` uses the same predicate override in its
+work estimate.
 
 ## Deferred generic actions
 

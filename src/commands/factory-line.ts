@@ -1,3 +1,4 @@
+import { factoryLedgerDay } from './factory-budget.js';
 import { readPendingToolOriginals, readRetryWindows } from '../orchestrator/pipeline/factory-tool-errors.js';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
@@ -145,7 +146,8 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
     ];
     const backlog = stationed.filter(({ backlog: waiting }) => waiting)
       .map(({ stage, oldest_age_min, threshold_min }) => ({ flag: 'BACKLOG', stage, oldest_age_min, threshold_min }));
-    const { share, zone } = spendPolicy(listDir, config.list?.name || basename(listDir), config.operations?.timezone);
+    const lane = config.list?.name || basename(listDir);
+    const { share, zone } = spendPolicy(listDir, lane, config.operations?.timezone);
     const dayFormat = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' });
     const dayKey = (value: string) => dayFormat.format(new Date(value));
     const day = dayKey(asOf);
@@ -156,8 +158,14 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       WHERE created_at<=? AND (COALESCE(settled_at,'')='' OR settled_at>?)
       AND (COALESCE(released_at,'')='' OR released_at>?)
     `).get(asOf, asOf, asOf) as { usd: number };
-    const spend = { day, timezone: zone, spent_usd: items.filter((item) => dayKey(item.occurred_at) === day)
-      .reduce((sum, item) => sum + item.usd_cost, 0), reserved_usd: reserved.usd, share_usd: share };
+    const native = items.filter((item) => dayKey(item.occurred_at) === day)
+      .reduce((sum, item) => sum + item.usd_cost, 0);
+    const ledger = factoryLedgerDay(listDir, lane, day, asOf);
+    const spend = { day, timezone: zone, spent_usd: native + (ledger?.booked_usd ?? 0),
+      reserved_usd: reserved.usd + (ledger?.open_usd ?? 0), share_usd: share,
+      ...(ledger ? { ao_spend_usd: native, ledger_billed_usd: ledger.billed_usd,
+        ledger_unbilled_usd: ledger.unbilled_usd, monid_billed_usd: ledger.monid_billed_usd,
+        monid_unbilled_usd: ledger.monid_unbilled_usd, ledger_requests: ledger.requests } : {}) };
     const stageEntries = byStage.get(selectedStage) ?? [];
     const details = stageEntries.filter((event) => !event.left_at || event.left_at > asOf)
       .map((event) => ({ record_id: event.record_id, entered_at: event.entered_at, age_min: minutes(now - Date.parse(event.entered_at)),

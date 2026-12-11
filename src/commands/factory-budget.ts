@@ -24,6 +24,26 @@ const listLedger = <T>(listDir: string, reader: (db: Db) => T, empty: T) => {
   const db = new Database(file, { readonly: true, fileMustExist: true });
   try { return reader(db); } finally { db.close(); }
 };
+export const factoryLedgerDay = (listDir: string, lane: string, day: string, asOf: string) =>
+  listLedger(listDir, (ledger) => ledger.prepare(`
+    WITH timed AS (
+      SELECT provider,estimate_usd,billed_usd,nominal_usd,
+        state='open' OR settled_at IS NULL OR settled_at> ? AS is_open
+      FROM reservations WHERE lane=? AND day=? AND reserved_at<=?
+    )
+    SELECT
+      COALESCE(SUM(CASE WHEN is_open THEN estimate_usd ELSE 0 END),0) AS open_usd,
+      COALESCE(SUM(CASE WHEN NOT is_open THEN ${charge} ELSE 0 END),0) AS booked_usd,
+      COALESCE(SUM(CASE WHEN NOT is_open THEN billed_usd ELSE 0 END),0) AS billed_usd,
+      COALESCE(SUM(CASE WHEN NOT is_open AND billed_usd IS NULL THEN ${charge} ELSE 0 END),0) AS unbilled_usd,
+      COALESCE(SUM(CASE WHEN NOT is_open AND provider GLOB 'monid:*' THEN billed_usd ELSE 0 END),0) AS monid_billed_usd,
+      COALESCE(SUM(CASE WHEN NOT is_open AND provider GLOB 'monid:*' AND billed_usd IS NULL THEN ${charge} ELSE 0 END),0) AS monid_unbilled_usd,
+      COUNT(*) AS requests
+    FROM timed`).get(asOf,lane,day,asOf) as {
+      open_usd: number; booked_usd: number; billed_usd: number; unbilled_usd: number;
+      monid_billed_usd: number; monid_unbilled_usd: number; requests: number;
+    }, null);
+
 const nativeHistory = (db: Db, ids: string[]) => {
   const params = ids.map(() => '?').join(',');
   const events = db.prepare(`SELECT record_id AS row_id,SUM(usd_cost) AS usd,MAX(occurred_at) AS at
@@ -93,8 +113,8 @@ export const estimateFactorySlice = ({ db, listDir, lane, template, steps, rows,
 };
 
 type SpendItem = { provider: string; usd: number; at: string; open: number };
-export const factorySliceSpend = ({ db, listDir, lane, tag, day, since }: {
-  db: Db; listDir: string; lane: string; tag?: string; day: string; since: string;
+export const factorySliceSpend = ({ db, listDir, lane, tag, since }: {
+  db: Db; listDir: string; lane: string; tag?: string; since: string;
 }) => {
   const native = db.prepare(`SELECT provider,usd_cost AS usd,occurred_at AS at,0 AS open
     FROM cost_events WHERE occurred_at>=?`).all(since) as SpendItem[];
@@ -106,14 +126,10 @@ export const factorySliceSpend = ({ db, listDir, lane, tag, day, since }: {
       CASE WHEN state='open' THEN reserved_at ELSE COALESCE(settled_at,reserved_at) END AS at,
       state='open' AS open FROM reservations WHERE lane=? AND run_tag=? AND (state='open' OR settled_at>=?)`)
     .all(lane, tag, since) as SpendItem[], []) : [];
-  const laneLedgerUsd = listLedger(listDir, (ledger) => (ledger.prepare(`
-    SELECT COALESCE(SUM(CASE WHEN state='open' THEN estimate_usd ELSE ${charge} END),0) AS usd
-    FROM reservations WHERE lane=? AND day=?`).get(lane, day) as { usd: number }).usd, 0);
   const items = [...native, ...pending, ...tools];
   return {
     items,
     actual_usd: items.filter((item) => !item.open).reduce((sum, item) => sum + item.usd, 0),
     open_usd: items.filter((item) => item.open).reduce((sum, item) => sum + item.usd, 0),
-    lane_ledger_usd: laneLedgerUsd,
   };
 };

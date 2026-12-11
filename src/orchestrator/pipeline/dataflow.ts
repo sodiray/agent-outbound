@@ -1002,6 +1002,7 @@ const createLazyExecutionContext = ({
   config,
   force,
   rerunStepIds = new Set<string>(),
+  explicitStepIds = new Set<string>(),
   clock,
 }: {
   db: any;
@@ -1009,6 +1010,7 @@ const createLazyExecutionContext = ({
   config: any;
   force: boolean;
   rerunStepIds?: Set<string>;
+  explicitStepIds?: Set<string>;
   clock?: PipelineClock;
 }) => {
   const state: { mcp: any; toolCatalog: any } = { mcp: null, toolCatalog: null };
@@ -1032,6 +1034,7 @@ const createLazyExecutionContext = ({
       mcp: state.mcp,
       toolCatalog: state.toolCatalog,
       force: force || rerunStepIds.has(step.id),
+      forceWhen: explicitStepIds.has(step.id),
       now: clockIso(clock),
     };
   };
@@ -1095,7 +1098,15 @@ export const runPipelineDataflow = async ({
   graph.warnings.forEach((warning) => console.warn(warning));
   if (graph.errors.length > 0) throw new Error(`Invalid pipeline graph: ${graph.errors.join('; ')}`);
 
-    const rawSteps: any[] = flattenPipelineSteps(config).filter((step) => String(step?.kind || '') !== 'on_event');
+  const rawSteps: any[] = flattenPipelineSteps(config).filter((step) => String(step?.kind || '') !== 'on_event');
+  const explicitStepIds = new Set(rerunSteps.map((id) => id.trim()).filter(Boolean));
+  for (const id of explicitStepIds) {
+    const step = rawSteps.find((candidate) => candidate.id === id);
+    if (!step || step.kind !== 'enrich' || step.side_effecting === true ||
+        /"(?:human_contact|external_mutation)"/.test(JSON.stringify([step.tool,step.waterfall,step.fallback_tools]))) {
+      throw new Error(`--rerun-step requires a non-transmitting enrichment step: "${id}".`);
+    }
+  }
   const db = openListDb({ listDir, readonly: dryRun });
   const factory = config.canary;
   const yieldSample = factoryAdmission && hasYieldContracts(config) ? new Map<string, { passed: number; rejected: number }>() : null;
@@ -1348,7 +1359,8 @@ export const runPipelineDataflow = async ({
       listDir,
       config,
       force,
-      rerunStepIds: repeat ?? new Set(rerunSteps.map((id) => String(id).trim()).filter(Boolean)),
+      rerunStepIds: repeat ?? explicitStepIds,
+      explicitStepIds,
       clock,
     });
     const loaders = new Map<string, ReturnType<typeof createBatchLoader<DataflowRecord, StepExecutionOutcome>>>();

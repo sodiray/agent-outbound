@@ -1312,14 +1312,14 @@ const resolveStepId = (step: any, index: number) => {
 // how many would actually re-run vs be skipped (fresh cache or `when` mismatch).
 // Mirrors the per-record staleness logic in executeEnrichmentStepOnRecords so the
 // dry-run impact preview is accurate.
-export const countEnrichWorkForStep = ({ db, listDir = '', config = {}, step, stepId = '', rows = [], force = false }: { db: any; listDir?: string; config?: Record<string, any>; step: any; stepId?: string; rows?: any[]; force?: boolean }) => {
+export const countEnrichWorkForStep = ({ db, listDir = '', config = {}, step, stepId = '', rows = [], force = false, forceWhen = false }: { db: any; listDir?: string; config?: Record<string, any>; step: any; stepId?: string; rows?: any[]; force?: boolean; forceWhen?: boolean }) => {
   const id = String(stepId || step?.id || '').trim() || 'enrich';
   const stepConfig = enrichmentStepConfig(step);
   const executionConfig = executionConfigForEnrichmentStep({ stepConfig, config, listDir });
   const memoization = memoizationConfigForStep(stepConfig);
   const paidTool = paidToolEffect(stepConfig);
   const statusColumn = stepStatusColumn(id);
-  const whenPredicate = whenPredicateForStep({ step, stepConfig });
+  const whenPredicate = forceWhen ? undefined : whenPredicateForStep({ step, stepConfig });
   const result = { would_enrich: 0, skip_fresh: 0, skip_when: 0 };
   for (const record of rows || []) {
     const whenOutcome = shouldRunForRecord({ record, predicate: whenPredicate, listDir });
@@ -1657,6 +1657,7 @@ export const executeEnrichmentStepOnRecords = async ({
   rows,
   stepId = '',
   force = false,
+  forceWhen = false,
   executeAction = executeEnrichmentAction,
   emailVerificationProvider,
 }: {
@@ -1669,6 +1670,7 @@ export const executeEnrichmentStepOnRecords = async ({
   rows: any[];
   stepId?: string;
   force?: boolean;
+  forceWhen?: boolean;
   executeAction?: typeof executeEnrichmentAction;
   emailVerificationProvider?: EmailVerificationProvider;
 }) => {
@@ -1683,7 +1685,7 @@ export const executeEnrichmentStepOnRecords = async ({
   const concurrency = Number(stepConfig?.concurrency || 3);
   const targetColumns = getTargetColumnsForStepConfig(stepConfig || {});
   const statusColumn = stepStatusColumn(id);
-  const whenPredicate = whenPredicateForStep({ step, stepConfig });
+  const whenPredicate = forceWhen ? undefined : whenPredicateForStep({ step, stepConfig });
   if (targetColumns.length > 0 || statusColumn) {
     ensureRecordColumns({
       db,

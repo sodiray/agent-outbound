@@ -70,6 +70,7 @@ export type StepExecutionContext = {
   toolCatalog?: unknown;
   aiConfig?: unknown;
   force?: boolean;
+  forceWhen?: boolean;
   now?: string;
   composeGenerateObject?: ComposeGenerator;
   emailVerificationProvider?: EmailVerificationProvider;
@@ -602,6 +603,7 @@ const executeEnrichBatch = async (
     rows,
     stepId,
     force: Boolean(ctx.force),
+    forceWhen: Boolean(ctx.forceWhen),
     emailVerificationProvider: ctx.emailVerificationProvider,
   });
   const failures = new Map((Array.isArray(result.errors) ? result.errors : []).map((error) => [

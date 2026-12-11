@@ -82,7 +82,7 @@ When `depends_on` uses qualified references (e.g., `website_research.owner_name`
 
 Cache TTL (`cache: 90d`) provides time-based expiration on top of the hash check.
 
-Paid and side-effecting `tool_call` steps instead fingerprint the resolved arguments delivered to the tool. Definition-only edits do not replay a settled call; a changed resolved argument does. Set `rerun: true` on the step or use `pipeline --rerun-step ID` for an intentional replay.
+Paid and side-effecting `tool_call` steps instead fingerprint the resolved arguments delivered to the tool. Definition-only edits do not replay a settled call; a changed resolved argument does. For an intentional replay of a non-transmitting enrichment, use `pipeline --rerun-step ID`. This overrides its memo and its `when` predicate for selected rows.
 
 ## Step Result Memoization
 

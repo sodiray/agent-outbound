@@ -121,8 +121,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
   const estimateFor = (rows: (Id & Record<string, unknown>)[], additional = 0, sourceUsd = 0) =>
     read((db) => estimateFactorySlice({ db, listDir, lane, template: config.extends, steps, rows,
       additional, sourceUsd, policy: effectivePolicy }));
-  const readSpend = (status: Status, since: string) => read((db) => factorySliceSpend({
-    db, listDir, lane, tag: commandEnv.AGENCY_SPEND_RUN_TAG, day: String(status.sections.spend.rows[0].day), since,
+  const readSpend = (since: string) => read((db) => factorySliceSpend({
+    db, listDir, lane, tag: commandEnv.AGENCY_SPEND_RUN_TAG, since,
   }));
   const preflight = (status: Status, accounted: ReturnType<typeof readSpend>, estimate: number) => {
     const spend = status.sections.spend.rows[0];
@@ -146,7 +146,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
     if (estimate + accounted.actual_usd + accounted.open_usd > runBudget + 1e-9) {
       return { code: 'spend_cap', detail: `Slice estimate $${estimate.toFixed(4)} exceeds remaining run budget.` };
     }
-    if (estimate + accounted.lane_ledger_usd + Number(spend.spent_usd) + Number(spend.reserved_usd) > share + 1e-9) {
+    if (estimate + Number(spend.spent_usd) + Number(spend.reserved_usd) > share + 1e-9) {
       return { code: 'spend_cap', detail: `Slice estimate $${estimate.toFixed(4)} exceeds remaining lane share.` };
     }
     return null;
@@ -179,7 +179,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
         await refreshWalletObservations(listDir, policy.wallets);
         const preBoard = board(['spend', 'wallets', 'stalls']);
         if (preBoard.alerted) return complete('stall_or_andon');
-        const accounted = readSpend(preBoard, since);
+        const accounted = readSpend(since);
         const admission = preflight(preBoard, accounted, estimate.estimate_usd);
         if (admission) return complete('budget_preflight', admission);
         Object.assign(state, { spent: accounted.actual_usd, reserved: accounted.open_usd });
@@ -189,7 +189,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
         const reportSlice = (pipeline: Awaited<ReturnType<typeof runPipelineDataflow>> | null, yields: YieldRow[] = [],
           deferred = { count: 0, categories: {} as Record<string, number> },
         ) => {
-          const settled = readSpend(board(['spend']), since);
+          const settled = readSpend(since);
           Object.assign(state, { spent: settled.actual_usd, reserved: settled.open_usd });
           line({ event: 'settlement', slice: state.slices, spent_usd: settled.actual_usd, open_usd: settled.open_usd });
           const current = board();
@@ -233,7 +233,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
           const repriced = estimateFor(exactRows);
           const current = board(['spend', 'wallets', 'stalls']);
           if (current.alerted) return complete('stall_or_andon');
-          const sourceCharges = readSpend(current, since);
+          const sourceCharges = readSpend(since);
           Object.assign(state, { spent: sourceCharges.actual_usd, reserved: sourceCharges.open_usd });
           const afterSourcing = preflight(current, sourceCharges, repriced.estimate_usd);
           line({ event: 'pipeline_admission', slice: state.slices, ...repriced, rows: exactRows.length, admitted: !afterSourcing });
