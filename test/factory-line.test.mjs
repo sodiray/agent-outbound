@@ -359,7 +359,7 @@ test('explicit enrichment rerun overrides only its own when and previews the sam
   const dry=command(list,...scope,'--rerun-step','qualify','--dry-run');
   assert.equal(before.status,0,before.stderr);
   assert.equal(dry.status,0,dry.stderr);
-  const counts=(r)=>JSON.parse(r.stdout).result.pipeline;
+  const counts=(r)=>JSON.parse(r.stdout).result.steps;
   assert.equal(counts(before)[0].would_enrich,0);
   assert.equal(counts(dry)[0].would_enrich,1);
   assert.equal(counts(dry)[1].would_enrich,0);
