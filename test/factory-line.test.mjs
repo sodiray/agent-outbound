@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { estimateFactorySlice, factorySliceSpend } from '../dist/commands/factory-budget.js';
+import { classifyToolFailure } from '../dist/orchestrator/pipeline/factory-tool-errors.js';
 import { readWalletObservations, refreshWalletObservations } from '../dist/commands/factory-observations.js';
 import { withFactoryQueue } from '../dist/orchestrator/runtime/factory-queue.js';
 import assert from 'node:assert/strict';
@@ -497,6 +498,101 @@ test('bounded run sources 50 ready through the native DAG and logs review and wa
   assert.equal(counters.filter((call) => call === 'CONTACT').length, 50);
 });
 
+
+test('tool cooldowns persist, skip old work and stop only at a repeat or half of a slice', async (t) => {
+  const clock = '2026-12-11T10:29:15.279Z';
+  const fault = (service, category) => classifyToolFailure('retryable enrichment error: '+JSON.stringify({
+    retryable:true,failures:[{service,category}],
+  }),clock,true);
+  assert.equal(fault('first_party','http_403').wake_at,'2026-12-12T10:29:15.279Z');
+  assert.equal(fault('exa_contents','http_429').refusal,'rate_limited');
+  assert.equal(fault('exa_contents','enotfound').site_unreachable,false);
+  assert.equal(fault('exa_contents','monid_ack_pending').wake_at,null);
+  const steps = [{
+    id: 'fetch_verify_site', kind: 'enrich', action: 'tool_call',
+    inputs: ['business_name'], args_map: { name: 'business_name' }, tool: { server: 'fake-fetch', tools: ['FETCH'], effect: { class: 'data_lookup' } },
+    output_map: { site_verified: 'site_verified' }, outputs: { site_verified: { type: 'string', description: 'Fixture' } },
+  }];
+  const runCase = (kind, labels, plan = {}) => {
+    const list = fixture(t, steps, labels.map((label, i) => ({
+      _row_id: `r-${String(i).padStart(3,'0')}`, business_name: label,
+    })));
+    const path = join(list, 'outbound.yaml');
+    const config = JSON.parse(readFileSync(path, 'utf8'));
+    config.factory_run = { slice_rows: 4, source_max_usd: 0, default_row_estimate_usd: 0.01,
+      wallets: ['local'], daily_share_usd: 10, contact_steps: ['fetch_verify_site'] };
+    writeFileSync(path, JSON.stringify(config));
+    writeFileSync(join(list,'.outbound/wallet-balances.json'),JSON.stringify([
+      {wallet:'local',balance_usd:1,observed_at:new Date().toISOString()},
+    ]));
+    writeFileSync(join(list,'fake.cjs'),`
+      const fs = require('node:fs');
+      const [label] = process.argv.slice(2);
+      fs.appendFileSync('requests.log',label+'\\n');
+      if (label !== 'ok') {
+        if (label === 'broken') process.stderr.write('execution failed in command\\n');
+        else process.stderr.write('(node:13) ExperimentalWarning: SQLite is an experimental feature and might change at any time\\n'
+          +'(Use \`node --trace-warnings ...\` to show where the warning was created)\\n'
+          +'retryable enrichment error: '+JSON.stringify({retryable:true,failures:[{service:'first_party',category:label}]}));
+        process.exitCode=1;
+      } else console.log(JSON.stringify({site_verified:'yes'}));
+    `);
+    writeFileSync(join(list, 'mcp.json'), JSON.stringify({ mcpServers: { 'fake-fetch': {
+      type:'command',command:process.execPath,args:[join(list,'fake.cjs')],cwd:list,
+      tools:[{slug:'FETCH',input_schema:{type:'object',properties:{name:{type:'string'}}},
+        invoke:{argv:['{{name}}'],result:'stdout_json'}}],
+    }}}));
+    if (plan.legacy || plan.custody) {
+      const db = openListDb({listDir:list,readonly:false});
+      db.prepare("INSERT INTO errored_events(run_id,record_id,step_id,kind,error,occurred_at) VALUES ('old',?,'fetch_verify_site','enrich',?,?)")
+        .run('r-000', 'retryable enrichment error: '+JSON.stringify({retryable:true,failures:[{category:plan.custody ? 'monid_ack_pending' : 'http_521'}]}),new Date().toISOString());
+      db.close();
+    }
+    const result = command(list,'run',list,'--until','50','ready','--budget','1','--max-rows',String(plan.max ?? labels.length));
+    assert.ok(result.stdout, kind+' '+result.stderr);
+    const payload = JSON.parse(result.stdout).result;
+    assert.ok(payload?.logfile, kind+' '+result.stdout+' '+result.stderr);
+    const events = readFileSync(payload.logfile,'utf8').trim().split('\n').map(JSON.parse);
+    return {list,result,payload,events};
+  };
+  const mixed = runCase('mixed', ['http_521','connect_timeout','http_429','und_err_socket','ok','ok','ok','ok']);
+  assert.equal(mixed.payload.stop,'max_rows',mixed.result.stderr);
+  assert.equal(mixed.payload.slices,2);
+  assert.match(mixed.result.stderr,/deferred: 4/);
+  assert.ok(!mixed.events.some((row) => row.code === 'tool_error'));
+  inspect(mixed.list,(db) => {
+    const rows = db.prepare("SELECT reason,wake_at,occurred_at FROM pipeline_events WHERE reason GLOB 'deferred:tool_error:*'").all();
+    assert.equal(rows.length,4);
+    for (const row of rows) {
+      assert.equal(Date.parse(row.wake_at)-Date.parse(row.occurred_at), (row.reason.endsWith('http_429') ? 24 : 6)*3_600_000);
+    }
+  });
+  const again = runCase('repeat', ['http_521','ok','ok','ok','http_521','http_521','http_521','http_521','ok']);
+  assert.equal(again.payload.stop,'tool_error',again.result.stderr);
+  assert.equal(again.payload.slices,2);
+  const refusal = again.events.find((entry) => entry.code === 'tool_error');
+  assert.deepEqual(refusal.categories,{http_521:4});
+  assert.equal(refusal.step,'fetch_verify_site');
+  assert.equal(refusal.retryable,true);
+  assert.doesNotMatch(refusal.detail,/ExperimentalWarning|trace-warnings/);
+  const board = command(again.list,'status',again.list,'--refusals','--json');
+  assert.deepEqual(JSON.parse(board.stdout).refusals.rows[0].categories,{http_521:4});
+  const permanent = runCase('half nondeferrable', ['nxdomain','broken','ok','ok','ok','ok']);
+  assert.equal(permanent.payload.stop,'tool_error',permanent.result.stderr);
+  assert.equal(permanent.payload.slices,1);
+  inspect(permanent.list,(db) => {
+    const row = db.prepare('SELECT disqualified_gate,disqualify_reason FROM records WHERE _row_id=?').get('r-000');
+    assert.deepEqual(row,{disqualified_gate:'fetch_verify_site',disqualify_reason:'site_unreachable'});
+    assert.equal(db.prepare("SELECT count(*) AS n FROM pipeline_events WHERE COALESCE(wake_at,'')<>''").get().n,0);
+  });
+  const skip = runCase('skip legacy', ['http_521','broken','ok','ok','ok','ok','ok','ok','ok'], {legacy:true,max:8});
+  assert.equal(skip.payload.stop,'max_rows',skip.result.stderr);
+  assert.equal(skip.payload.slices,2);
+  assert.doesNotMatch(readFileSync(join(skip.list,'requests.log'),'utf8'),/http_521/);
+  const custody = runCase('pending original', ['monid_ack_pending','ok','ok','ok','ok','ok'], {custody:true,max:5});
+  assert.equal(custody.payload.stop,'max_rows',custody.result.stderr);
+  assert.doesNotMatch(readFileSync(join(custody.list,'requests.log'),'utf8'),/monid_ack_pending/);
+});
 
 test('contact batches from different lanes respect the shared FIFO and existing pacing floor', async () => {
   const key = 'fixture-contacts-' + Date.now();

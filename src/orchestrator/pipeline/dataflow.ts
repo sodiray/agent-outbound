@@ -1,3 +1,4 @@
+import { classifyToolFailure, readPendingToolOriginals, readRetryWindows, type SliceToolFailure } from './factory-tool-errors.js';
 import { countYieldDecision, hasYieldContracts } from './yield-contracts.js';
 import { canaryState, configDigest, ensureFactorySchema, enterStation, leaveStation, persistRefusal, refusalCode, refusalSummary, terminalArrival } from './factory-line.js';
 import { randomUUID } from 'node:crypto';
@@ -1262,6 +1263,13 @@ export const runPipelineDataflow = async ({
     }
 
     const byStep: Record<string, number> = {};
+    const toolFailures: SliceToolFailure[] = [];
+    const configuredStepIds = new Set(steps.map(({ id }) => id));
+    const asOf = clockIso(clock);
+    const coolingSteps = factory ? new Set([...readRetryWindows(db, asOf, configuredStepIds),
+      ...readPendingToolOriginals(db, asOf, configuredStepIds)]
+      .map(({ record_id, step_id }) => JSON.stringify([record_id, step_id]))) : new Set<string>();
+    const timeReady = makeTimeReadiness({ db, clock, config });
     const summary = {
       records_in: rows.length,
       selection,
@@ -1796,7 +1804,7 @@ export const runPipelineDataflow = async ({
       initialSkippedByRecord: skippedByRecord,
       isApplicable: makeApplicable({ db, listDir, config, force }),
       isDependencyResolved: makeDependencyResolved({ listDir, steps }),
-      isTimeReady: makeTimeReadiness({ db, clock, config }),
+      isTimeReady: (state, step) => !coolingSteps.has(JSON.stringify([getRecordRowId(state.record), step.id])) && timeReady(state, step),
       loadStep: async (step, record, inFlight) => {
         if (factory) enterStation(db, getRecordRowId(record), step.id, clockIso(clock), digest);
         emitActivity({ event: 'step_start', phase: 'pipeline', step: step.id, kind: step.kind, rows: 1 });
@@ -1810,14 +1818,32 @@ export const runPipelineDataflow = async ({
         const recordId = getRecordRowId(recordState.record);
         const now = clockIso(clock);
         const reason = String(outcome.reason || '');
+        const failedTool = outcome.errored ? classifyToolFailure(reason, now, step.kind === 'enrich' && Boolean(step.step.outputs?.site_verified)) : null;
         const mayRefuse = outcome.errored || (!step.dropGate && (!outcome.passed || outcome.executed === false));
-        const denial = mayRefuse ? refusalCode(reason) : undefined;
+        const denial = mayRefuse ? failedTool ? failedTool.refusal : refusalCode(reason) : undefined;
         if (denial && denial !== 'review_hold') {
           persistRefusal(db, recordId, step.id, denial, reason, now, runId);
           summary.errors.push({ step: step.id, record_id: recordId, error: reason, refusal: denial });
           return { record: refreshRecord({ db, record: recordState.record }), resolved: false, errored: true };
         }
         const persisted = await persistOutcome(recordState, step, outcome);
+        if (failedTool) {
+          toolFailures.push({ step: step.id, record_id: recordId, ...failedTool });
+          if (failedTool.site_unreachable) {
+            if (writeFilterFailure({ db, record: recordState.record, stepId: step.id,
+              reason: 'site_unreachable', drop: true }) === 'dropped') {
+              insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,
+                kind: step.kind, passed: false, reason: 'site_unreachable', occurred_at: now } });
+              leaveStation(db, recordId, step.id, now, 'rejected');
+              return { ...persisted, dropped: true };
+            }
+          }
+          if (failedTool.wake_at) {
+            insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,
+              kind: step.kind, passed: false, reason: `deferred:tool_error:${failedTool.category}`,
+              wake_at: failedTool.wake_at, occurred_at: now } });
+          }
+        }
         if (denial === 'review_hold' || outcome.parked ||
             ((step.kind === 'review' || step.kind === 'manual_task') && persisted.resolved === false && !persisted.errored)) {
           persistRefusal(db, recordId, step.id, 'review_hold', reason || 'awaiting_review', now, runId);
@@ -1936,6 +1962,7 @@ export const runPipelineDataflow = async ({
     });
     return factory ? {
       ...summary, refusals, factory_exit: factoryExit ? 1 : 0,
+      ...(toolFailures.length ? { tool_failures: toolFailures } : {}),
       ...(yieldSample ? { yield_sample: Object.fromEntries(yieldSample) } : {}),
     } : summary;
   } catch (error) {

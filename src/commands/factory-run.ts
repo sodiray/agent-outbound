@@ -1,3 +1,4 @@
+import { assessSliceToolFailures, readPendingToolOriginals, readRetryWindows, saveToolStops } from '../orchestrator/pipeline/factory-tool-errors.js';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -34,6 +35,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
   const policy = config.factory_run;
   if (!config.canary || !policy) throw new Error('--until requires canary and factory_run policy blocks.');
   const steps = flattenPipelineSteps(config);
+  const stepIds = new Set(steps.map((step) => String(step.id)));
   const reviewIds = steps.filter(({ kind }) => kind === 'review').map(({ id }) => String(id));
   const contacts = new Set(policy.contact_steps);
   const contactParams = [...contacts];
@@ -85,7 +87,10 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
         AND COALESCE(r.review_flagged_at,'')='' ${terminal} ${fenced} ${unknownOriginal}
       ORDER BY r.updated_at,r._row_id
     `).all(...(terminal ? [digest] : []), ...contactParams) as (Id & Record<string, unknown>)[];
-    return filterRecordsForCanary(rows.filter((row) => !attempted.has(row._row_id) && !isRecordCommitted(row)), isolation)
+    const asOf = new Date().toISOString();
+    const cooling = new Set([...readRetryWindows(db, asOf, stepIds), ...readPendingToolOriginals(db, asOf, stepIds)]
+      .map(({ record_id }) => record_id));
+    return filterRecordsForCanary(rows.filter((row) => !attempted.has(row._row_id) && !cooling.has(row._row_id) && !isRecordCommitted(row)), isolation)
       .filter(({ _row_id }) => !hasUnapprovedPipelineReview({ db, recordId: _row_id, reviewIds }))
       .slice(0, count);
   });
@@ -154,6 +159,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
     try {
       const state = { ready: readyCount(), considered: 0, reserved: 0, spent: 0, slices: 0 };
       const attempted = new Set<string>();
+      const priorCategories = new Set<string>();
       const complete = (reason: string, refusal?: { code: string; detail: string }) => {
         if (refusal) {
           line({ event: 'refusal', ...refusal });
@@ -180,13 +186,20 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
         state.slices += 1;
         line({ event: 'admission', slice: state.slices, ...estimate, rows: existing.length + toSource });
         const sourced = short && isolation.mode === 'off' ? await runSourcing({ listDir, limit: short }) : null;
-        const reportSlice = (pipeline: Awaited<ReturnType<typeof runPipelineDataflow>> | null, yields: YieldRow[] = []) => {
+        const reportSlice = (pipeline: Awaited<ReturnType<typeof runPipelineDataflow>> | null, yields: YieldRow[] = [],
+          deferred = { count: 0, categories: {} as Record<string, number> },
+        ) => {
           const settled = readSpend(board(['spend']), since);
           Object.assign(state, { spent: settled.actual_usd, reserved: settled.open_usd });
           line({ event: 'settlement', slice: state.slices, spent_usd: settled.actual_usd, open_usd: settled.open_usd });
           const current = board();
-          line({ event: 'slice', slice: state.slices, sourced: sourced?.inserted_total ?? 0, target: until, pipeline, board: current.sections, ...(yields.length ? { yield: yields } : {}), ...state });
-          progress(`Slice ${state.slices}: ${state.ready}/${until} ready\n${statusMarkdown(current.sections)}`);
+          const reasons = Object.entries(deferred.categories).map(([category, count]) =>
+            count === deferred.count ? category : `${category}: ${count}`).join(', ');
+          const suffix = deferred.count ? ` · deferred: ${deferred.count} (${reasons})` : '';
+          const summary_line = `Slice ${state.slices}: ${state.ready}/${until} ready${suffix}`;
+          line({ event: 'slice', slice: state.slices, sourced: sourced?.inserted_total ?? 0, target: until, pipeline, deferred,
+            summary_line, board: current.sections, ...(yields.length ? { yield: yields } : {}), ...state });
+          progress(`${summary_line}\n${statusMarkdown(current.sections)}`);
           for (const row of yields.filter((entry) => entry.flag !== null)) {
             const message = yieldLine(row);
             line({ event: 'yield', slice: state.slices, ...row, message });
@@ -253,13 +266,26 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, progress
             return [];
           }
         })();
-        const current = reportSlice(pipeline, yields);
+        const errors = 'tool_failures' in pipeline ? pipeline.tool_failures ?? [] : [];
+        const finding = assessSliceToolFailures(errors, 'records_in' in pipeline ? pipeline.records_in : scope.length, priorCategories);
+        priorCategories.clear();
+        for (const category of finding.categories) priorCategories.add(category);
+        const current = reportSlice(pipeline, yields, finding.deferred);
         const refusals = 'refusals' in pipeline ? pipeline.refusals : [];
         for (const { code, count, detail } of refusals) {
           line({ event: 'refusal', slice: state.slices, code, count, detail });
           progress(`refused:${code} ${count}\n  ${detail}\n`);
         }
-        if (refusals.some(({ code }) => code !== 'review_hold') || ('errored' in pipeline && pipeline.errored)) return complete('refused');
+        if (refusals.some(({ code }) => code !== 'review_hold')) return complete('refused');
+        if (finding.stops.length) {
+          const db = openListDb({ listDir, readonly: false });
+          try { saveToolStops(db, finding.stops, new Date().toISOString(), runId); } finally { db.close(); }
+          for (const stop of finding.stops) {
+            line({ event: 'refusal', slice: state.slices, code: 'tool_error', ...stop, detail: stop.sample });
+            progress(`refused:tool_error ${stop.count} (${stop.step})\n  ${stop.sample}\n`);
+          }
+          return complete('tool_error');
+        }
         if (current.alerted) return complete('stall_or_andon');
       }
       return complete(state.ready >= until ? 'target' : 'max_rows');

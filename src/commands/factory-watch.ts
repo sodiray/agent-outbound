@@ -31,7 +31,7 @@ const journalHits = (listDir: string, since: string, want: (condition: Condition
     if (want('run-end') && stop && String(stop.at) >= since) {
       const slice = notes.filter((note) => note.event === 'slice').at(-1);
       const final_slice = slice ? { slice: slice.slice, ready: slice.ready,
-        target: slice.target, line: `Slice ${slice.slice}: ${slice.ready}/${slice.target ?? '—'} ready` } : null;
+        target: slice.target, line: slice.summary_line ?? `Slice ${slice.slice}: ${slice.ready}/${slice.target ?? '—'} ready` } : null;
       output.push({ condition: 'run-end', at: String(stop.at), result: { run: { run_id: file.slice('factory-run-'.length, -'.jsonl'.length), ...stop }, final_slice } });
     }
     if (want('refusal')) {
@@ -49,7 +49,7 @@ export const watchFactory = async ({ list, condition, timeout, interval, code }:
   list: string; condition: string; timeout: string; interval: string; code: string;
 }) => {
   if (!conditions.some((entry) => entry === condition)) throw new Error(`Use one of: ${conditions.join(', ')}.`);
-  if (code && (!['refusal', 'any'].includes(condition) || !refusalCodes.some((key) => key === code))) {
+  if (code && (!['refusal', 'any'].includes(condition) || !(code === 'tool_error' || refusalCodes.some((key) => key === code)))) {
     throw new Error('Use --code with refusal or any and a recognized refusal code.');
   }
   const wait = measure(timeout, 1000);
@@ -92,6 +92,15 @@ export const watchFactory = async ({ list, condition, timeout, interval, code }:
         const refusal = db.prepare(`SELECT * FROM refusals WHERE occurred_at>=? AND (?='' OR code=?) ORDER BY occurred_at,id LIMIT 1`)
           .get(started, code, code) as Row | undefined;
         if (refusal) hits.push({ condition: 'refusal', at: String(refusal.occurred_at), result: { refusal } });
+      }
+      if (want('refusal') && (!code || code === 'tool_error') && hasFactoryTable(db, 'factory_tool_stops')) {
+        const stop = db.prepare(`SELECT 'tool_error' AS code, step_id, count, detail, evidence, occurred_at, run_id
+          FROM factory_tool_stops WHERE occurred_at>=? ORDER BY occurred_at,id LIMIT 1`).get(started) as Row | undefined;
+        if (stop) {
+          const { evidence, ...fields } = stop;
+          hits.push({condition:'refusal',at:String(fields.occurred_at),
+            result:{refusal:{...fields,...JSON.parse(String(evidence))}}});
+        }
       }
       if (want('run-end') || want('refusal')) hits.push(...journalHits(listDir, started, want, code));
       return hits.sort((a,b) => a.at.localeCompare(b.at))[0];

@@ -1,3 +1,4 @@
+import { readPendingToolOriginals, readRetryWindows } from '../orchestrator/pipeline/factory-tool-errors.js';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, join } from 'node:path';
@@ -65,14 +66,37 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
     `).all(asOf) : []) as Station[];
     const steps = flattenPipelineSteps(config);
     const stepIds = [...new Map(steps.map((step) => [String(step.id), { ...step, id: String(step.id) }])).values()];
+    const configuredStepIds = new Set(stepIds.map(({ id }) => id));
+    const retryWindows = readRetryWindows(db, asOf, configuredStepIds);
+    const blockedOriginals = readPendingToolOriginals(db, asOf, configuredStepIds);
+    const cooling = new Set([...retryWindows, ...blockedOriginals]
+      .map(({ record_id, step_id }) => JSON.stringify([record_id, step_id])));
     const transitions = [
       ...observed.filter((entry) => entry.stage !== '@terminal'),
       ...deriveStations(db, stepIds, asOf, new Set(observed.map((entry) => entry.record_id))),
     ];
+    const toolStops = hasFactoryTable(db, 'factory_tool_stops');
     const refusals = hasFactoryTable(db, 'refusals') ? db.prepare(`
       SELECT code,count(*) AS count FROM refusals WHERE occurred_at BETWEEN ? AND ?
       GROUP BY code ORDER BY count DESC,code
     `).all(cutoff, asOf) as Row[] : [];
+    if (toolStops) {
+      const toolRows = db.prepare(`SELECT step_id, count, detail, evidence, occurred_at
+        FROM factory_tool_stops WHERE occurred_at BETWEEN ? AND ? ORDER BY id DESC`).all(cutoff,asOf) as {
+        step_id: string; count: number; detail: string; evidence: string; occurred_at: string;
+      }[];
+      const byStep = new Map<string, Row>();
+      for (const row of toolRows) {
+        const existing = byStep.get(row.step_id);
+        const evidence = JSON.parse(row.evidence);
+        const categories = { ...(existing?.categories as Record<string, number> | undefined) };
+        for (const [key, count] of Object.entries(evidence.categories as Record<string, number>)) categories[key] = (categories[key] ?? 0) + count;
+        byStep.set(row.step_id, { code: 'tool_error', step_id: row.step_id,
+          count: Number(existing?.count ?? 0) + row.count, categories, retryable: (existing?.retryable ?? true) && evidence.retryable,
+          detail: existing?.detail ?? row.detail });
+      }
+      refusals.push(...byStep.values());
+    }
     const stages = [...new Map([
       ...stepIds.map((step) => [step.id, [] as Station[]] as const),
       ...transitions.map((event) => [event.stage, [] as Station[]] as const),
@@ -95,7 +119,9 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         const time = Date.parse(event.left_at);
         return time <= clock ? Math.max(latest, time) : latest;
       }, run.started) : 0;
-      const quiet = recent ? Math.min(oldest - (now - clock), clock - progress) : 0;
+      const actionable = waiting.filter(({ record_id }) => !cooling.has(JSON.stringify([record_id,stage])));
+      const oldestActionable = actionable.reduce((old, event) => Math.max(old, clock - Date.parse(event.entered_at)), 0);
+      const quiet = recent ? Math.min(oldestActionable, clock - progress) : 0;
       return {
         stage, waiting: entries.length ? waiting.length : null, median_age_min: minutes(median(ages)),
         oldest_age_min: waiting.length ? minutes(oldest) : null,
@@ -134,13 +160,17 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       .reduce((sum, item) => sum + item.usd_cost, 0), reserved_usd: reserved.usd, share_usd: share };
     const stageEntries = byStage.get(selectedStage) ?? [];
     const details = stageEntries.filter((event) => !event.left_at || event.left_at > asOf)
-      .map((event) => ({ record_id: event.record_id, entered_at: event.entered_at, age_min: minutes(now - Date.parse(event.entered_at)), evidence: event.evidence }));
+      .map((event) => ({ record_id: event.record_id, entered_at: event.entered_at, age_min: minutes(now - Date.parse(event.entered_at)),
+        evidence: event.evidence, wake_at: retryWindows.find((row) => row.record_id === event.record_id && row.step_id === event.stage)?.wake_at ?? null }));
     const stageMetrics = stationed.find(({ stage }) => stage === selectedStage);
     const refusalTotal = refusals.reduce((sum, item) => sum + Number(item.count), 0);
     const stageRefusals = selectedStage && hasFactoryTable(db, 'refusals') ? db.prepare(`
       SELECT record_id,code,detail,occurred_at FROM refusals WHERE step_id=? AND occurred_at<=?
       ORDER BY occurred_at DESC,id DESC LIMIT 10
     `).all(selectedStage, asOf) as Row[] : [];
+    if (selectedStage && toolStops) stageRefusals.push(...db.prepare(`
+      SELECT 'tool_error' AS code,step_id,count,detail,occurred_at FROM factory_tool_stops
+      WHERE step_id=? AND occurred_at<=? ORDER BY occurred_at DESC,id DESC LIMIT 10`).all(selectedStage,asOf) as Row[]);
     const available: Record<string, Row[]> = {
       stages: stationed.map(({ stage, waiting, median_age_min, oldest_age_min, advanced_1h, yield: passRate, evidence }) =>
         ({ stage, waiting, median_age_min, oldest_age_min, advanced_1h, yield: passRate, evidence })),
@@ -212,7 +242,7 @@ export const statusCommand = ({ list, all, flags, asOf, since, stage }: {
 };
 
 const cell = (value: unknown) => value === null || value === undefined ? '—' :
-  (Array.isArray(value) ? value.join(', ') : String(value)).replaceAll('|', '\\|').replace(/[\r\n]+/g, ' ');
+  (Array.isArray(value) ? value.join(', ') : typeof value === 'object' ? JSON.stringify(value) : String(value)).replaceAll('|', '\\|').replace(/[\r\n]+/g, ' ');
 export const statusMarkdown = (sections: Record<string, Section>) => Object.entries(sections).map(([topic, section]) => {
   const cols = [...new Set(section.rows.flatMap(Object.keys))];
   const rows = cols.length ? section.rows : [{ result: 'none' }];

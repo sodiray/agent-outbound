@@ -215,3 +215,25 @@ failing batches, and `run-end` includes the final slice and stop reason
 from the run journal. `refusal` starts at watch time and reads persistence
 and preflight journal refusals. `any` names the earliest matching event
 seen at a poll. Timeout returns the board with exit 2.
+
+## Tool failures and retry windows
+
+A failed tool attempt keeps its original error receipt. A structured
+transient enrichment failure also writes a retry event with `wake_at`.
+Service errors, timeouts and connection failures wait six hours. HTTP
+403 and 429 bot-block results wait 24 hours. Definitive DNS and NXDOMAIN
+results from an owned-site verification step become a `site_unreachable`
+park under that step. An explicit provider rate-limit refusal continues
+to use its existing provider guard. Cooling rows keep their displayed
+age and are skipped by slice admission. They do not drive STALL while
+their wake time is in the future. Older recorded transient errors use
+their original attempt timestamp for the same window. A refusal for an
+unresolved paid original remains fenced under its custody rules.
+
+The slice prints deferred counts by category and moves on to eligible
+rows. Errors stop a run when at least half the slice has non-deferrable
+errors at one step, or two successive slices share an error category.
+The stop has reason `tool_error` and records the affected step, distinct
+row counts by category, retryability and one cleaned sample. This makes
+the repeat or concentration visible in status and watch while allowing
+isolated origin outages to cool down without blocking other work.
