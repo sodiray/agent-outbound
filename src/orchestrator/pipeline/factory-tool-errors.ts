@@ -6,7 +6,7 @@ export type ToolFailure = {
   category: string; retryable: boolean; wake_at: string | null; site_unreachable: boolean; sample: string; refusal?: RefusalCode; originalPending?: boolean;
 };
 export type SliceToolFailure = ToolFailure & { step: string; record_id: string };
-type FaultEnvelope = { retryable?: unknown; category?: unknown; failures?: { category?: unknown; service?: unknown }[] };
+type FaultEnvelope = { retryable?: unknown; category?: unknown; service?: unknown; failures?: { category?: unknown; service?: unknown }[] };
 const hours = 3_600_000;
 export const contactRetryMs = 10_000;
 export const isProviderTransportWait = (category: string) => category === 'provider_transport';
@@ -31,7 +31,8 @@ export const classifyToolFailure = (reason: string, at: string, siteFetch = fals
   const categories = Array.isArray(payload?.failures)
     ? payload.failures.map((failure) => categoryName(failure?.category)).filter(Boolean)
     : [categoryName(payload?.category)].filter(Boolean);
-  const faults = Array.isArray(payload?.failures) ? payload.failures : [];
+  const faults = Array.isArray(payload?.failures) ? payload.failures
+    : payload?.category ? [payload] : [];
   const firstPartyDns = categories.length > 0 && categories.every((name) => dns.test(name))
     && faults.every((item) => !item?.service || item.service === 'first_party');
   const site_unreachable = siteFetch && firstPartyDns;
@@ -46,12 +47,12 @@ export const classifyToolFailure = (reason: string, at: string, siteFetch = fals
   const interval = (name: string) => block.test(name) ? 24 : dns.test(name) ? 0 : 6;
   const primary = [...categories].sort((a,b) => interval(b) - interval(a))[0];
   const http = /\bHTTP[ _]([45]\d\d)\b/i.exec(reason)?.[1];
-  const transport = /^(?:monid_timeout|connect_timeout|connection|fetch_failed|timeout|http_5\d\d)$/i;
+  const transport = /^(?:monid_timeout|(?:und_err_)?connect_timeout|connection|fetch_failed|timeout|http_5\d\d)$/i;
   const originalPending = /Command provider [^\n]*? exited with /i.test(reason) &&
     /Monid submit is awaiting an acknowledged run ID|\b(?:monid_ack_pending|monid_lease_expired)\b/i.test(reason);
   const providerTransport = !refusal && !originalPending && (faults.some((item) => isProvider(item) && transport.test(categoryName(item.category)))
     || (!faults.some((item) => item?.service === 'first_party')
-      && /\b(?:monid_timeout|fetch failed|connect_timeout)\b|Command provider [^\n]*? timed out after /i.test(sample)));
+      && /\b(?:monid_timeout|fetch failed|(?:und_err_)?connect_timeout)\b|Command provider [^\n]*? timed out after /i.test(sample)));
   const category = providerTransport ? 'provider_transport' : primary || (http ? `http_${http}` : /\b(?:timed out|timeout|etimedout)\b/i.test(reason) ? 'timeout' : 'tool_failure');
   const retryable = payload?.retryable === true && !site_unreachable && !refusal && !providerDenied;
   return { category, retryable, site_unreachable, sample, ...(refusal ? { refusal } : {}), ...(originalPending ? { originalPending } : {}),
@@ -116,8 +117,11 @@ export const assessSliceToolFailures = (errors: SliceToolFailure[], size: number
   const whollyQueued = size > 0 && new Set(queueWaits.map(({ record_id }) => record_id)).size === size
     && errors.every(({ category }) => category === 'lock_wait');
   const queueKey = JSON.stringify(['provider:contacts', 'lock_wait']);
-  const transportWait = errors.find(({ category }) => isProviderTransportWait(category));
-  const operational = errors.filter(({ category, originalPending }) => category !== 'lock_wait' && !originalPending && !isProviderTransportWait(category));
+  const providerWaits = errors.filter(({ category, originalPending }) => originalPending
+    || category === 'monid_ack_pending' || isProviderTransportWait(category));
+  const transportWait = size > 0 && new Set(providerWaits.map(({ record_id }) => record_id)).size === size
+    ? providerWaits[0] : undefined;
+  const operational = errors.filter((error) => error.category !== 'lock_wait' && !providerWaits.includes(error));
   const categories = new Set(operational.map(({ step, category }) => JSON.stringify([step, category])));
   if (whollyQueued) categories.add(queueKey);
   const deferred = errors.filter((error) => error.wake_at);

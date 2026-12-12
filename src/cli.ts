@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { sourceMembership } from './orchestrator/sourcing/membership.js';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -397,7 +398,7 @@ const printHelp = () => {
   process.stdout.write(`  config author <list> --request TEXT [--force]\n`);
   process.stdout.write(`  config infer-deps <list> [--write]\n`);
   process.stdout.write(`  refresh-tools <list>\n`);
-  process.stdout.write(`  source <list> [--limit N] [--more N] [--redensify] [--dry-run] [--sample N]\n`);
+  process.stdout.write(`  source <list> [--limit N] [--more N] [--redensify] [--dry-run] [--sample N]\n  source <list> --members FILE --strategy ID [--members-sha256 SHA] [--dry-run]\n`);
   process.stdout.write(`  source-territory <list> <territoryId> [--r0 350] [--floor 60] [--dry-run] [--max-calls 400] [--concurrency 5]\n`);
   process.stdout.write(`  remove <list> --row ROW_ID\n`);
   process.stdout.write(`  remove <list> --where SQL\n`);
@@ -1919,6 +1920,16 @@ const run = async () => {
 
   if (command === 'source') {
     const list = String(argv.shift() || '');
+    if (argv.includes('--members') || argv.includes('--strategy') || argv.includes('--members-sha256')) {
+      const file = consumeFlag(argv, '--members', '');
+      const strategyId = consumeFlag(argv, '--strategy', '');
+      const expectedSha = argv.includes('--members-sha256') ? consumeFlag(argv, '--members-sha256', '') : undefined;
+      const dryRun = hasFlag(argv, '--dry-run');
+      if (!file || !strategyId || argv.length) throw new Error('Use source <list> --members FILE --strategy ID [--members-sha256 SHA] [--dry-run].');
+      setResponseContext({ command: 'source', list });
+      out()(sourceMembership({ list, file, strategyId, dryRun, expectedSha }));
+      return;
+    }
     const limit = toNumber(consumeFlag(argv, '--limit', '0'), 0);
     const more = toNumber(consumeFlag(argv, '--more', '0'), 0);
     const dryRun = hasFlag(argv, '--dry-run');

@@ -1255,11 +1255,11 @@ test('tool cooldowns persist, skip old work and stop only at a repeat or half of
   assert.equal(skip.payload.stop,'max_rows',skip.result.stderr);
   assert.equal(skip.payload.slices,2);
   assert.doesNotMatch(readFileSync(join(skip.list,'requests.log'),'utf8'),/http_521/);
-  const provider = runCase('provider pause', ['transport','ok','ok','ok'], {transport:true});
+  const provider = runCase('provider pause', ['transport','transport','transport','ok','ok','ok'], {transport:true});
   assert.equal(provider.payload.stop, 'until_total', provider.result.stderr);
   assert.equal(provider.events.filter(({event}) => event === 'provider_wait').length, 1);
   assert.equal(provider.events.filter(({event}) => event === 'provider_resume').length, 1);
-  assert.deepEqual(readFileSync(join(provider.list,'requests.log'),'utf8').trim().split('\n').sort(), ['ok','ok','ok','transport']);
+  assert.deepEqual(readFileSync(join(provider.list,'requests.log'),'utf8').trim().split('\n').sort(), ['ok','ok','ok','transport','transport','transport']);
   const custody = runCase('pending original', ['monid_ack_pending','ok','ok','ok','ok','ok'], {custody:true,max:5});
   assert.equal(custody.payload.stop,'max_rows',custody.result.stderr);
   assert.doesNotMatch(readFileSync(join(custody.list,'requests.log'),'utf8'),/monid_ack_pending/);
@@ -1463,6 +1463,12 @@ test('command exits preserve actionable stderr and do not turn a custody fence i
   assert.equal(failure.originalPending, true);
   const transport = classifyToolFailure('Command provider "lane" tool "FIND_CONTACT" exited with 1. stderr: fetch failed', new Date().toISOString());
   assert.equal(transport.category, 'provider_transport');
+  const ownership = classifyToolFailure('retryable enrichment error: {"service":"exa_search","category":"monid_timeout"}', new Date().toISOString());
+  assert.equal(ownership.category, 'provider_transport');
+  assert.equal(classifyToolFailure('Command provider "lane" exited with 1. stderr: und_err_connect_timeout', new Date().toISOString()).category, 'provider_transport');
+  const partial = assessSliceToolFailures([{ ...ownership, step: 'manufacturer_ownership_context_v1', record_id: 'one' }], 2, new Set());
+  assert.equal(partial.transportWait, undefined);
+  assert.deepEqual(partial.stops, []);
   assert.equal(assessSliceToolFailures([{ ...transport, step: 'find_contact', record_id: 'one' }], 1, new Set()).transportWait?.sample, transport.sample);
 });
 
@@ -1496,4 +1502,62 @@ test('a second contact process gets a larger FIFO wait without raising concurren
     child.stdin.end();
     if (child.exitCode === null) await new Promise((resolve) => child.once('exit', resolve));
   }
+});
+
+test('exact source membership imports 60 domains without visiting the state cache or changing existing records', (t) => {
+  const list = fixture(t, [], []);
+  const cfgPath = join(list, 'outbound.yaml');
+  const config = JSON.parse(readFileSync(cfgPath, 'utf8'));
+  config.source = { identity: ['domain'], dedup_key: 'domain', strategies: [{
+    id: 'maps-by-state', kind: 'keyword_geo', keywords: ['CO','AZ','KY'], geos: ['US'],
+    tool: { server: 'cache', tools: ['LOAD'], effect: { class: 'data_lookup' } },
+    output_map: { business_name: 'name', domain: 'domain', source_website: 'website', source_metro: 'source_metro' },
+  }] };
+  writeFileSync(cfgPath, JSON.stringify(config));
+  const cachePath = join(list,'state-cache.json');
+  writeFileSync(cachePath, JSON.stringify({ CO: [{ domain: 'off-sweep.example' }], AZ: [{ domain: 'another.example' }] }));
+  const cacheTool = join(list, 'cache.mjs');
+  writeFileSync(cacheTool, `import {readFileSync,writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(join(list,'cache-touched'))},'read'); console.log(readFileSync(${JSON.stringify(cachePath)},'utf8'));`);
+  writeFileSync(join(list,'mcp.json'),JSON.stringify({mcpServers:{cache:{
+    type:'command',command:process.execPath,args:[cacheTool],tools:[{ slug:'LOAD',invoke:{argv:[],result:'stdout_json'} }],
+  }}}));
+  const db = openListDb({listDir:list,readonly:false});
+  db.exec(`WITH RECURSIVE seed(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seed WHERE n<15000)
+    INSERT INTO records(_row_id,id,business_name,domain,created_at,updated_at) SELECT 'prior-'||n,'prior-'||n,'Earlier '||n,
+      'prior-'||n||'.example',datetime('now'),datetime('now') FROM seed`);
+  db.close();
+  const file = join(list,'delta.json');
+  const members = Array.from({length:60}, (_, index) => ({
+    business_name: `Sweep ${index}`, domain: index < 5 ? `www.prior-${index + 1}.example` : `new-${index}.example`,
+    source_metro: 'Colorado Springs, CO',
+  }));
+  writeFileSync(file,JSON.stringify({label:'exact-sweep',members}));
+  const run = (...flags) => command(list,'source',list,'--members',file,'--strategy','maps-by-state',...flags);
+  const preview = run('--dry-run');
+  assert.equal(preview.status,0,preview.stderr + preview.stdout);
+  assert.equal(JSON.parse(preview.stdout).result.planned_inserts,55);
+  inspect(list,(reader) => assert.equal(reader.prepare('SELECT COUNT(*) AS n FROM records').get().n,15000));
+  const wrongHash = run('--members-sha256', '0'.repeat(64));
+  assert.notEqual(wrongHash.status,0);
+  assert.match(wrongHash.stdout + wrongHash.stderr,/SHA-256 did not match/);
+  const start = performance.now();
+  const applied = run();
+  assert.equal(applied.status,0,applied.stderr + applied.stdout);
+  const receipt = JSON.parse(applied.stdout).result;
+  assert.deepEqual([receipt.membership_count, receipt.inserted, receipt.deduped_against_lane, receipt.rowid_range],
+    [60,55,5,[15001,15055]]);
+  t.diagnostic(`15k lane, 60-domain import: ${Math.round(performance.now()-start)} ms wall`);
+  inspect(list,(reader) => {
+    const fresh = reader.prepare('SELECT domain,source_pass,source_website FROM records WHERE rowid>15000 ORDER BY rowid').all();
+    assert.deepEqual(fresh.map(({domain}) => domain),members.slice(5).map(({domain}) => domain));
+    assert.ok(fresh.every(({source_pass,domain,source_website}) => source_pass==='exact-sweep' && source_website===`https://${domain}/`));
+    assert.equal(reader.prepare("SELECT business_name FROM records WHERE rowid=1").get().business_name,'Earlier 1');
+    assert.equal(JSON.parse(reader.prepare('SELECT receipt FROM source_membership_receipts').get().receipt).inserted,55);
+  });
+  assert.throws(() => readFileSync(join(list,'cache-touched')), {code:'ENOENT'});
+  assert.equal(JSON.parse(run().stdout).result.inserted,0);
+  writeFileSync(file,JSON.stringify({label:'exact-sweep',members:members.slice(1)}));
+  const mismatch = run();
+  assert.notEqual(mismatch.status,0);
+  assert.match(mismatch.stdout + mismatch.stderr,/bound to different bytes or strategy/);
 });

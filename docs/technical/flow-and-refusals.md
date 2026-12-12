@@ -332,9 +332,26 @@ seconds, lets other eligible rows advance first, and gives those rows a
 new FIFO ticket when they are selected again within the original bounds.
 Two consecutive slices entirely deferred by this mechanism stop the run.
 
-A provider transport fault pauses admission and records the pause and
-resume. A keep-alive owner yields the lane writer lease during that
+A slice entirely affected by provider transport or acknowledgement delays
+pauses admission and records the pause and resume. Isolated rows defer. A keep-alive owner yields the lane writer lease during that
 pause and re-reads the cohort after reacquiring it. This gives subsequent
 eligible work a paced retry opportunity. A command exit reports the
 child's stderr as a tool error. A command reporting an outstanding paid
 original still fences that original until exact reconciliation.
+
+A bounded sweep import accepts an immutable manifest through
+`ao source LIST --members FILE --strategy ID`. The manifest supplies
+`label` and `members`, with each member carrying its exact domain,
+business name, and the source fields declared by the selected
+`keyword_geo` strategy's output map. Its existing source exclusion
+rules and native record insert apply. The importer reads a slim lane
+identity projection for deterministic domain deduplication, including
+historical and held records. Cache partitions, source tools, AI dedup,
+and pipeline steps are outside this command.
+
+SQLite commits the rows and their receipt together. The receipt records
+the label, manifest SHA-256, counts, inserted IDs and first/last rowid.
+An identical replay reads the original receipt and inserts zero.
+Reusing a label with changed bytes or strategy refuses.
+`--members-sha256` binds the expected bytes before the first import. `--dry-run`
+predicts membership counts without writing rows or claiming the label.
