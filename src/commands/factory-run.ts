@@ -353,7 +353,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
             const scoped = new Set((db.prepare(`SELECT r._row_id FROM records r WHERE ${inScope} AND NOT (${clearWhere(db)})`).all() as Id[])
               .map(({ _row_id }) => _row_id));
             return readTransportCooldowns(db,now).filter(({record_id,step_id,wake_at}) =>
-              transportSteps.has(step_id) && scoped.has(record_id) && !attempted.has(record_id) && wake_at > now)
+              transportSteps.has(step_id) && scoped.has(record_id) && (!selection.cohort || selection.cohort.has(record_id))
+              && !attempted.has(record_id) && wake_at > now)
               .map(({wake_at}) => wake_at).sort()[0];
           }) : undefined;
           if (nextTransport || transport.detail) {

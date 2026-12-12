@@ -1984,6 +1984,11 @@ console.log(JSON.stringify({fixture_tool:'recovered'}));`);
     env:{...process.env,AO_GLOBAL_ROOT:join(list,'global'),AO_FACTORY_DISCOVERY_BINDING:binding}});
   assert.equal(result.status,0,result.stderr+result.stdout);
   assert.equal(JSON.parse(result.stdout).result.ready,1);
+  const empty=spawnSync(process.execPath,[cli,'run',list,'--until','1','ready','--keep-alive','--until-total','1',
+    '--run-cap-usd','1','--max-rows','2','--where','rowid < 0'],{encoding:'utf8',timeout:5_000,
+    env:{...process.env,AO_GLOBAL_ROOT:join(list,'global'),AO_FACTORY_DISCOVERY_BINDING:binding}});
+  assert.equal(empty.status,0,empty.stderr+empty.stdout);
+  assert.equal(JSON.parse(empty.stdout).result.stop,'cohort_exhausted');
   assert.equal(readFileSync(join(list,'called'),'utf8'),'GET\n');
   assert.equal(inspect(list,(db)=>db.prepare("SELECT fixture_tool FROM records WHERE _row_id='due'").get().fixture_tool),'recovered');
 });
