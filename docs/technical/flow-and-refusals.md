@@ -359,3 +359,16 @@ An identical replay reads the original receipt and inserts zero.
 Reusing a label with changed bytes or strategy refuses.
 `--members-sha256` binds the expected bytes before the first import. `--dry-run`
 predicts membership counts without writing rows or claiming the label.
+
+A bounded run can carry a lane-specific sealed verification binding.
+Exactly one command tool, with no fallback, is admitted through the
+verification FIFO. Both queues remain FIFO and retain stage-specific
+deferrals. Existing provider buckets continue to pace transport. A
+changed command, registry or executable digest fails closed before
+verification starts. Ordinary discovery uses its existing contact FIFO.
+
+When the deployment supplies mailbox evidence mapping,
+`status --full` includes a shared rolling-hour mailbox rate.
+The board counts unique current mailbox values for distinct native
+non-memo contact completions across sibling lane databases. It shows
+coverage and keeps verification and ready counts separate.

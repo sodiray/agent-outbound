@@ -9,10 +9,13 @@ const alive = (pid: number) => {
 };
 
 export const contactQueue = 'provider:contacts';
-export const contactQueueWait = (detail: string) => detail.includes(`timed out waiting for factory queue "${contactQueue}"`);
+export const verificationQueue = 'provider:verification';
+const contactQueues = new Set([contactQueue, verificationQueue]);
+export const contactQueueForWait = (detail: string) => [...contactQueues].find((queue) => detail.includes(`timed out waiting for factory queue "${queue}"`));
+export const contactQueueWait = (detail: string) => Boolean(contactQueueForWait(detail));
 const queuePath = () => join(getGlobalRoot(), 'factory-queue.sqlite');
 type Ticket = { id: number; pid: number; lane?: string; granted_ms?: number };
-export const readContactQueue = () => {
+export const readContactQueue = (queue = contactQueue) => {
   const empty = { depth: 0, waiting: 0, holder: null };
   const db = (() => {
     try { return new Database(queuePath(), { readonly: true, fileMustExist: true, timeout: 50 }); }
@@ -24,7 +27,7 @@ export const readContactQueue = () => {
     const hasOwners = db.prepare("SELECT 1 FROM sqlite_master WHERE name='ticket_owners'").get();
     const tickets = (db.prepare(hasOwners
       ? 'SELECT t.id,t.pid,o.lane,o.granted_ms FROM tickets t LEFT JOIN ticket_owners o ON t.id=o.ticket_id WHERE t.queue=? ORDER BY t.id'
-      : 'SELECT id,pid FROM tickets WHERE queue=? ORDER BY id').all(contactQueue) as Ticket[]).filter(({ pid }) => alive(pid));
+      : 'SELECT id,pid FROM tickets WHERE queue=? ORDER BY id').all(queue) as Ticket[]).filter(({ pid }) => alive(pid));
     const head = tickets[0];
     const holder = head && (head.granted_ms || !head.lane) ? {
       lane: head.lane || null, pid: head.pid, since: head.granted_ms ? new Date(head.granted_ms).toISOString() : null,
@@ -59,7 +62,7 @@ export const withFactoryQueue = async <T>(key: string, task: () => Promise<T>, m
       for (const entry of queued) if (!alive(entry.pid)) remove.run(entry.id);
       const live = queued.filter((entry) => alive(entry.pid));
       const head = live[0];
-      if (key === contactQueue) {
+      if (contactQueues.has(key)) {
         waiters.lanes = Math.max(waiters.lanes, Math.min(6, new Set(live.map(({ pid }) => pid)).size));
       }
       const prior = db.prepare('SELECT grant_ms,next_ms FROM pacing WHERE queue=?').get(key) as { grant_ms: number; next_ms: number } | undefined;

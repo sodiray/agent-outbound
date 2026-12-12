@@ -13,11 +13,12 @@ import { filterRecordsForCanary, assertListAccessForMutation } from '../orchestr
 import { committedWhere, inPlayWhere, openListDb } from '../orchestrator/runtime/db.js';
 import { getLogsDir, resolveListDir } from '../orchestrator/runtime/paths.js';
 import { withCommandEnvironment } from '../orchestrator/runtime/providers/command-process.js';
-import { contactQueue, contactQueueWait, withFactoryQueue } from '../orchestrator/runtime/factory-queue.js';
+import { contactQueue, contactQueueWait, verificationQueue, withFactoryQueue } from '../orchestrator/runtime/factory-queue.js';
 import { runSourcing } from '../orchestrator/sourcing/runner.js';
 import { assertFactoryRunning, statusCommand } from './factory-line.js';
 import { deriveStations } from './factory-history.js';
 import { observeFactoryRun, refreshWalletObservations } from './factory-observations.js';
+import { factoryVerification } from './factory-verification.js';
 import { estimateFactorySlice, factorySliceSpend } from './factory-budget.js';
 
 type Id = { _row_id: string };
@@ -64,6 +65,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
   const reviewIds = steps.filter(({ kind }) => kind === 'review').map(({ id }) => String(id));
   const contacts = new Set(policy.contact_steps);
   const contactParams = [...contacts];
+  const verifier = factoryVerification(listDir,steps,contacts);
   if ([...contacts].some((id) => !steps.some((step) => step.id === id))) throw new Error('Unknown factory_run contact step.');
   const isolation = assertListAccessForMutation(listDir);
   const filter = where.trim();
@@ -422,9 +424,14 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         };
         const pipeline = await runPipelineDataflow({
           listDir, where: `_row_id IN (${idsSql(scope)})`,
-          factoryAdmission: (stepId, execute) => contacts.has(stepId)
-            ? withFactoryQueue(contactQueue, () => verifyMoving(execute), policy.contact_gap_ms, undefined, listDir)
-            : verifyMoving(execute),
+          factoryAdmission: (stepId, execute) => {
+            if (stepId === verifier?.step) return withFactoryQueue(verificationQueue, () => {
+              verifier.assertCurrent();
+              return verifyMoving(execute);
+            },policy.contact_gap_ms,undefined,listDir);
+            return contacts.has(stepId) ? withFactoryQueue(contactQueue,() => verifyMoving(execute),
+              policy.contact_gap_ms,undefined,listDir) : verifyMoving(execute);
+          },
         });
         const stalled = observation.current?.stall();
         observation.current?.settle();

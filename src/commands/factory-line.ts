@@ -1,4 +1,5 @@
-import { readContactQueue } from '../orchestrator/runtime/factory-queue.js';
+import { factoryMailboxRate } from './factory-mailboxes.js';
+import { readContactQueue, verificationQueue } from '../orchestrator/runtime/factory-queue.js';
 import { readSupervisor, supervisorLine } from './factory-supervisor-state.js';
 import { readRetryWindows } from '../orchestrator/pipeline/factory-tool-errors.js';
 import { factoryLedgerDay } from './factory-budget.js';
@@ -121,6 +122,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
     const run = factoryRunWindow(listDir, now);
     const supervisor = readSupervisor(listDir, now);
     const contacts = readContactQueue();
+    const verification = readContactQueue(verificationQueue);
     const hasStations = hasFactoryTable(db, 'stage_transitions');
     const observed = (hasStations ? db.prepare(`
       SELECT record_id,stage,entered_at,left_at,outcome,'observed' AS evidence FROM stage_transitions
@@ -215,7 +217,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       yield: topics.includes('yield') ? yieldStatus(db, listDir, config, configDigest(listDir), asOf) : [],
       stage: [stageMetrics ?? { stage: selectedStage, waiting: null, evidence: 'unobserved' }, ...details, ...stageRefusals],
       supervisor: supervisor ? [supervisor] : [],
-      queue: [{ queue: 'provider:contacts', ...contacts }],
+      queue: [{ queue: 'provider:contacts', ...contacts }, { queue:verificationQueue, ...verification }],
       summary: [
         ...stationed.filter(({ stage }) => stepIds.some(({ id }) => id === stage))
           .map(({ stage, waiting, oldest_age_min }) => ({ station: stage, waiting_or_status: waiting, oldest_min: oldest_age_min })),
@@ -227,6 +229,8 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
           oldest_min: Math.max(...backlog.map((row) => row.oldest_age_min ?? 0)) }] : []),
         ...(supervisor ? [{ station: 'Supervisor', waiting_or_status: supervisorLine(supervisor) }] : []),
         { station: 'Contacts FIFO', waiting_or_status: `depth ${contacts.depth} · waiting ${contacts.waiting} · holder ${contacts.holder ? `${contacts.holder.lane ?? 'unknown lane'} (PID ${contacts.holder.pid})` : 'none'}` },
+        ...(process.env.AO_FACTORY_VERIFICATION_BINDING ? [{ station:'Verification FIFO',
+          waiting_or_status: `depth ${verification.depth} · waiting ${verification.waiting} · holder ${verification.holder?.lane ?? verification.holder?.pid ?? 'none'}` }] : []),
         { station: 'Canary' , waiting_or_status: 'confidence' in canary
           ? `c${canary.confidence} · ${Math.round(canary.fraction * 100)}% · next ${canary.next_in ?? '—'}` : 'off' },
       ],
@@ -239,7 +243,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
 };
 
 const defaultTopics = ['summary'];
-export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor'];
+export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor', 'mailboxes'];
 
 const statusDirectories = (list: string, all: boolean) => {
   const parent = resolveListDir(list || '.');
@@ -278,6 +282,7 @@ export const statusCommand = ({ list, all, flags, asOf, since, stage }: {
     }),
     as_of: stamp,
   }]));
+  if (topics.includes('mailboxes')) sections.mailboxes = { rows:factoryMailboxRate(directories[0],timestamp),as_of:stamp };
   return { sections, alerted: reports.some((report) => report.alerted) };
 };
 

@@ -1,3 +1,4 @@
+import { contactQueueForWait } from '../runtime/factory-queue.js';
 import type Database from 'better-sqlite3';
 import { refusalCode, type RefusalCode } from './factory-line.js';
 
@@ -120,9 +121,10 @@ const tally = (items: SliceToolFailure[]) => {
 
 export const assessSliceToolFailures = (errors: SliceToolFailure[], size: number, previous: Set<string>) => {
   const queueWaits = errors.filter(({ category }) => category === 'lock_wait');
-  const whollyQueued = size > 0 && new Set(queueWaits.map(({ record_id }) => record_id)).size === size
+  const queues = new Set(queueWaits.map(({sample}) => contactQueueForWait(sample)));
+  const whollyQueued = queues.size === 1 && !queues.has(undefined) && size > 0 && new Set(queueWaits.map(({ record_id }) => record_id)).size === size
     && errors.every(({ category }) => category === 'lock_wait');
-  const queueKey = JSON.stringify(['provider:contacts', 'lock_wait']);
+  const queueKey = JSON.stringify([[...queues][0], 'lock_wait']);
   const providerWaits = errors.filter(({ category, originalPending, connectWait }) => originalPending || connectWait
     || category === 'monid_ack_pending' || isProviderTransportWait(category));
   const transportWait = size > 0 && new Set(providerWaits.map(({ record_id }) => record_id)).size === size

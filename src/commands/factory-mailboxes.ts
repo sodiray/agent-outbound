@@ -1,0 +1,42 @@
+import { existsSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { openListDb, quoteIdentifier } from '../orchestrator/runtime/db.js';
+import { getDbPath } from '../orchestrator/runtime/paths.js';
+
+const hour = 3_600_000;
+export const factoryMailboxRate = (listDir: string, now: number) => {
+  const contract = /^([a-zA-Z_][a-zA-Z0-9_]*):([a-zA-Z_][a-zA-Z0-9_]*)$/
+    .exec(process.env.AO_FACTORY_MAILBOX_EVIDENCE ?? '');
+  if (!contract) return [];
+  const [,step,field] = contract;
+  const root = dirname(listDir);
+  const asOf = new Date(now).toISOString();
+  const since = new Date(now - hour).toISOString();
+  const paths = readdirSync(root,{withFileTypes:true})
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.')).map((entry) => join(root,entry.name))
+    .filter((path) => existsSync(getDbPath(path)));
+  const mailboxes = new Set<string>();
+  const coverage = { covered:0, unavailable:0 };
+  for (const path of paths) {
+    try {
+      const db = openListDb({listDir:path,readonly:true});
+      try {
+        if (!db.prepare("SELECT 1 FROM pragma_table_info('records') WHERE name=?").get(field)
+          || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='pipeline_events' AND type='table'").get()) continue;
+        const rows = db.prepare(`
+          SELECT DISTINCT lower(trim(r.${quoteIdentifier(field)})) AS mailbox
+          FROM pipeline_events e JOIN records r ON r._row_id=e.record_id
+          WHERE e.step_id=? AND e.passed=1 AND COALESCE(e.reason,'')='' AND e.occurred_at>? AND e.occurred_at<=?
+            AND r.${quoteIdentifier(field)} LIKE '%_@_%._%'
+        `).iterate(step,since,asOf) as Iterable<{mailbox:string}>;
+        for (const {mailbox} of rows) mailboxes.add(mailbox);
+        coverage.covered += 1;
+      } finally { db.close(); }
+    } catch (error) {
+      if (!/^SQLITE_(?:BUSY|LOCKED|CANTOPEN)/.test(String((error as {code?:string}).code))) throw error;
+      coverage.unavailable += 1;
+    }
+  }
+  return [{ mailboxes_per_hour:mailboxes.size, since, lanes:coverage.covered,
+    unavailable_lanes:coverage.unavailable, basis:'Distinct current mailbox values on fresh contact completions' }];
+};

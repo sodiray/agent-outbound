@@ -109,7 +109,7 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
         }
       }
       if (want('refusal') && eligibleCodes.length && hasFactoryTable(db, 'refusals')) {
-        const refusal = db.prepare(`SELECT * FROM refusals WHERE julianday(occurred_at)>=julianday(?) AND (${condition === 'any' ? `code<>'lock_wait' OR record_id='' OR detail NOT LIKE '%timed out waiting for factory queue "provider:contacts"%'` : '1'}) AND code IN (${eligibleCodes.map(() => '?').join(',')}) ORDER BY julianday(occurred_at),id LIMIT 1`)
+        const refusal = db.prepare(`SELECT * FROM refusals WHERE julianday(occurred_at)>=julianday(?) AND (${condition === 'any' ? `code<>'lock_wait' OR record_id='' OR (detail NOT LIKE '%timed out waiting for factory queue "provider:contacts"%' AND detail NOT LIKE '%timed out waiting for factory queue "provider:verification"%')` : '1'}) AND code IN (${eligibleCodes.map(() => '?').join(',')}) ORDER BY julianday(occurred_at),id LIMIT 1`)
           .get(sinceIso, ...eligibleCodes) as Row | undefined;
         if (refusal) hits.push({ condition: 'refusal', at: String(refusal.occurred_at), result: { refusal } });
       }

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { factoryPreparation } from '../dist/orchestrator/pipeline/factory-preparation.js';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -1644,4 +1645,97 @@ test('legacy backlog never stalls a scoped supervisor and a genuinely quiet in-s
   const mark=JSON.parse(readFileSync(join(stalled.list,'.outbound/factory-run-active.json'),'utf8'));
   assert.equal(mark.stall.waiting,1);
   assert.equal(mark.stall.stage,'fetch_verify_site');
+});
+
+test('sealed verification lane finishes while a distinct discovery lane holds the contact FIFO', async (t) => {
+  const lead = { _row_id:'exact', business_name:'Existing reviewed mailbox', lead_email:'owner@fixture.example' };
+  const step = { id:'verify',kind:'enrich',action:'tool_call',inputs:['lead_email'],tool:{
+    server:'isolated',tools:['CHECK'],effect:{class:'data_lookup'},
+  },args_map:{ lead_email:'lead_email' },outputs:{ verdict:{type:'string',description:'Fixture verification'} },
+  output_map:{verdict:'status'} };
+  const list=fixture(t,[step],[lead]);
+  const db=openListDb({listDir:list,readonly:false});
+  ensureRecordColumns({db,columns:['lead_email']});
+  db.prepare('UPDATE records SET lead_email=? WHERE _row_id=?').run(lead.lead_email,lead._row_id);
+  db.close();
+  const yaml=join(list,'outbound.yaml');
+  writeFileSync(yaml,JSON.stringify({...JSON.parse(readFileSync(yaml,'utf8')),factory_run:{
+    slice_rows:1,default_row_estimate_usd:.01,source_max_usd:0,daily_share_usd:5,wallets:['local'],contact_steps:['verify'],
+  }}));
+  const tool=join(list,'check.cjs');
+  const registry=join(list,'mcp.json');
+  const envelope=join(list,'verify-binding.json');
+  const invoked=join(list,'calls.log');
+  writeFileSync(tool,`
+    require('node:assert/strict').equal(process.argv[2],'verify-only');
+    require('node:assert/strict').equal(process.argv[3],'owner@fixture.example');
+    require('node:fs').appendFileSync(${JSON.stringify(invoked)},'verify-only\\n');
+    console.log(JSON.stringify({status:'valid'}));
+  `);
+  writeFileSync(registry,JSON.stringify({mcpServers:{isolated:{
+    type:'command',command:process.execPath,args:[tool],tools:[{slug:'CHECK',invoke:{
+      argv:['verify-only','{{lead_email}}'],result:'stdout_json',
+    }}],
+  }}}));
+  const sha=(path)=>createHash('sha256').update(readFileSync(path)).digest('hex');
+  writeFileSync(envelope,JSON.stringify({list_dir:list,step:'verify',server:'isolated',tool:'CHECK',mode:'verify-only',
+    program:tool,files:{[registry]:sha(registry),[tool]:sha(tool)}}));
+  writeFileSync(join(list,'.outbound/wallet-balances.json'),JSON.stringify([{wallet:'local',balance_usd:5,observed_at:new Date().toISOString()}]));
+  const old=process.env.AO_GLOBAL_ROOT;
+  process.env.AO_GLOBAL_ROOT=join(list,'global');
+  t.after(() => { if (old === undefined) delete process.env.AO_GLOBAL_ROOT; else process.env.AO_GLOBAL_ROOT=old; });
+  const paused=Promise.withResolvers();
+  const discovery=withFactoryQueue(contactQueue,()=>paused.promise,0,5000,'other-lane-discovery');
+  const run=()=>spawnSync(process.execPath,[cli,'run',list,'--until','1','ready','--budget','1','--max-rows','2','--where','rowid=1'],{
+    encoding:'utf8',timeout:4000,env:{...process.env,AO_FACTORY_VERIFICATION_BINDING:envelope},
+  });
+  try {
+    assert.equal(readContactQueue().holder.lane,'other-lane-discovery');
+    const result=run();
+    assert.equal(result.status,0,result.stderr+result.stdout);
+    assert.equal(JSON.parse(result.stdout).result.stop,'target');
+    assert.equal(readContactQueue().holder.lane,'other-lane-discovery');
+    assert.equal(readFileSync(invoked,'utf8'),'verify-only\n');
+    appendFileSync(tool,'\n');
+    const mismatch=run();
+    assert.notEqual(mismatch.status,0);
+    assert.match(mismatch.stdout+mismatch.stderr,/digest changed/);
+    assert.equal(readFileSync(invoked,'utf8'),'verify-only\n');
+  } finally {
+    paused.resolve();
+    await discovery;
+  }
+});
+
+test('full status uses one shared hourly mailbox count, deduped across sibling lanes', (t) => {
+  const parent=fixture(t,[],[]);
+  const asOf='2026-12-12T01:00:00Z';
+  for (const name of ['north','south']) {
+    const list=join(parent,name);
+    mkdirSync(list);
+    writeFileSync(join(list,'outbound.yaml'),JSON.stringify({list:{name},pipeline:[]}));
+    const db=openListDb({listDir:list,readonly:false});
+    ensureRecordColumns({db,columns:['lead_email']});
+    for (const [id,mail,at,reason] of [
+      ['dup','Shared@fixture.example','2026-12-12T00:30:00Z',''],
+      ['unique',`${name}@fixture.example`,'2026-12-12T00:35:00Z',''],
+      ['old','old@fixture.example','2026-12-11T23:59:59Z',''],
+      ['cached','memo@fixture.example','2026-12-12T00:35:00Z','memoization_hit'],
+    ]) {
+      upsertRecord({db,row:{_row_id:id,business_name:id,lead_email:mail}});
+      db.prepare(`INSERT INTO pipeline_events(event_id,record_id,step_id,kind,passed,reason,occurred_at)
+        VALUES (?,?,'find_contact','enrich',1,?,?)`).run(id,id,reason,at);
+    }
+    db.close();
+  }
+  for (const name of ['north','south']) {
+    const result=spawnSync(process.execPath,[cli,'status',join(parent,name),'--full','--as-of',asOf,'--json'],{
+      encoding:'utf8',env:{...process.env,AO_GLOBAL_ROOT:join(parent,'global'),AO_FACTORY_MAILBOX_EVIDENCE:'find_contact:lead_email'},
+    });
+    assert.equal(result.status,0,result.stderr+result.stdout);
+    const rows=JSON.parse(result.stdout).mailboxes.rows;
+    assert.equal(rows.length,1);
+    assert.equal(rows[0].mailboxes_per_hour,3);
+    assert.equal(rows[0].lanes,2);
+  }
 });
