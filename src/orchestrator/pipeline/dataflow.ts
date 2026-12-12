@@ -1,5 +1,5 @@
 import { factoryPreparation } from './factory-preparation.js';
-import { classifyToolFailure, contactRetryMs, custodyWake, readPendingToolOriginals, readRetryWindows, toolErrorWake, type SliceToolFailure } from './factory-tool-errors.js';
+import { classifyToolFailure, contactRetryMs, custodyWake, readPendingToolOriginals, readRetryWindows, transportWake, toolErrorWake, type SliceToolFailure } from './factory-tool-errors.js';
 import { countYieldDecision } from './yield-contracts.js';
 import { baselineFactoryClears, canaryState, configDigest, ensureFactorySchema, enterStation, isLaneRefusal, leaveStation, persistRefusal, refusalCode, refusalSummary, terminalArrival } from './factory-line.js';
 import { randomUUID } from 'node:crypto';
@@ -1056,6 +1056,7 @@ export const runPipelineDataflow = async ({
   rerunSteps = [],
   withdrawal,
   factoryAdmission,
+  factoryTransport,
   concurrency,
   clock,
 }: {
@@ -1069,6 +1070,7 @@ export const runPipelineDataflow = async ({
   rerunSteps?: string[];
   withdrawal?: { batch: number; from: string };
   factoryAdmission?: <T>(stepId: string, load: () => Promise<T>) => Promise<T>;
+  factoryTransport?: {steps: Set<string>; rows?: Map<string, {step_id:string; attempt_count:number}>};
   concurrency?: number;
   clock?: PipelineClock;
 }) => {
@@ -1280,8 +1282,10 @@ export const runPipelineDataflow = async ({
     const toolFailures: SliceToolFailure[] = [];
     const configuredStepIds = new Set(steps.map(({ id }) => id));
     const asOf = clockIso(clock);
+    const recovering = new Map(factoryTransport?.rows);
     const coolingSteps = factory ? new Set([...readRetryWindows(db, asOf, configuredStepIds),
       ...readPendingToolOriginals(db, asOf, configuredStepIds)]
+      .filter(({record_id,step_id}) => recovering.get(record_id)?.step_id !== step_id)
       .map(({ record_id, step_id }) => JSON.stringify([record_id, step_id]))) : new Set<string>();
     const timeReady = makeTimeReadiness({ db, clock, config });
     const summary = {
@@ -1819,7 +1823,12 @@ export const runPipelineDataflow = async ({
       initialSkippedByRecord: skippedByRecord,
       isApplicable: makeApplicable({ db, listDir, config, force }),
       isDependencyResolved: makeDependencyResolved({ listDir, steps }),
-      isTimeReady: (state, step) => !coolingSteps.has(JSON.stringify([getRecordRowId(state.record), step.id])) && timeReady(state, step),
+      isTimeReady: (state, step) => {
+        const id = getRecordRowId(state.record);
+        const recovery = recovering.get(id);
+        return (!recovery || recovery.step_id === step.id) && !coolingSteps.has(JSON.stringify([id,step.id]))
+          && timeReady(state, step);
+      },
       loadStep: async (step, record, inFlight) => {
         if (factory) enterStation(db, getRecordRowId(record), step.id, clockIso(clock), digest);
         emitActivity({ event: 'step_start', phase: 'pipeline', step: step.id, kind: step.kind, rows: 1 });
@@ -1839,11 +1848,17 @@ export const runPipelineDataflow = async ({
         if (denial && denial !== 'review_hold') {
           persistRefusal(db, recordId, step.id, denial, reason, now, runId);
           if (!isLaneRefusal(denial, reason)) {
-            const wake_at = denial === 'lock_wait' ? new Date(Date.parse(now) + contactRetryMs).toISOString() : custodyWake(now);
+            const transportAttempt = factoryTransport?.steps.has(step.id) &&
+              (denial === 'monid_ack_pending' || denial === 'monid_lease_expired')
+              ? 1 + (factoryTransport.rows?.get(recordId)?.attempt_count ?? 0) : undefined;
+            const wake_at = transportAttempt ? transportWake(now,transportAttempt)
+              : denial === 'lock_wait' ? new Date(Date.parse(now) + contactRetryMs).toISOString() : custodyWake(now);
+            const deferred = transportAttempt ? `deferred:tool_error:provider_transport:retry:${transportAttempt}` : `deferred:${denial}`;
             insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,
-              kind: step.kind, passed: false, reason: `deferred:${denial}`, wake_at, occurred_at: now } });
+              kind: step.kind, passed: false, reason: deferred, wake_at, occurred_at: now } });
             toolFailures.push({ step: step.id, record_id: recordId, category: denial, wake_at, retryable: true,
-              site_unreachable: false, sample: failedTool?.sample ?? denial });
+              site_unreachable: false, sample: failedTool?.sample ?? denial,
+              ...(transportAttempt ? {transport_attempt:transportAttempt,originalPending:true} : {}) });
           }
           summary.errors.push({ step: step.id, record_id: recordId, error: reason, refusal: denial });
           return { record: refreshRecord({ db, record: recordState.record }), resolved: false, errored: true };
@@ -1860,16 +1875,24 @@ export const runPipelineDataflow = async ({
               return { ...persisted, dropped: true };
             }
           }
-          const wake_at = failedTool.originalPending ? custodyWake(now)
+          const transportAttempt = factoryTransport?.steps.has(step.id)
+            && (failedTool.category === 'provider_transport' || failedTool.originalPending && failedTool.rowTransport)
+            ? 1 + (factoryTransport.rows?.get(recordId)?.attempt_count ?? 0) : undefined;
+          const wake_at = transportAttempt ? transportWake(now,transportAttempt)
+            : failedTool.originalPending ? custodyWake(now)
             : failedTool.wake_at ?? (factoryAdmission && !failedTool.site_unreachable ? toolErrorWake(now) : null);
-          if (!failedTool.site_unreachable) toolFailures.push({ step: step.id, record_id: recordId, ...failedTool, wake_at });
+          if (!failedTool.site_unreachable) toolFailures.push({ step: step.id, record_id: recordId, ...failedTool, wake_at,
+            ...(transportAttempt ? {transport_attempt:transportAttempt} : {}) });
           if (wake_at) {
             const custody = failedTool.rowTransport && failedTool.originalPending ? 'provider_transport:' : '';
+            const retryReason = transportAttempt ? `provider_transport:retry:${transportAttempt}` : `${custody}${failedTool.category}`;
             insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,
-              kind: step.kind, passed: false, reason: `deferred:tool_error:${custody}${failedTool.category}`,
+              kind: step.kind, passed: false, reason: `deferred:tool_error:${retryReason}`,
               wake_at, occurred_at: now } });
           }
         }
+        if (recovering.get(recordId)?.step_id === step.id && outcome.passed && !outcome.errored
+          && outcome.executed !== false && !reason.startsWith('skipped:')) recovering.delete(recordId);
         if (denial === 'review_hold' || outcome.parked ||
             ((step.kind === 'review' || step.kind === 'manual_task') && persisted.resolved === false && !persisted.errored)) {
           persistRefusal(db, recordId, step.id, 'review_hold', reason || 'awaiting_review', now, runId);

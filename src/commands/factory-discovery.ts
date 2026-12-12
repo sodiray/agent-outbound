@@ -13,6 +13,7 @@ const schema = z.object({
   steps: z.array(z.object({
     step: z.string(), server: z.string(), tool: z.string(), first_arg: z.string(), program: z.string(),
   })).min(1),
+  transport_recovery: z.array(z.string()).optional(),
   files: z.record(z.string().regex(/^[a-f0-9]{64}$/)),
 });
 
@@ -46,7 +47,12 @@ export const factoryDiscovery = (listDir: string, steps: Record<string, unknown>
     }
   };
   assertCurrent();
+  const transportSteps = new Set(contract.transport_recovery ?? []);
+  if ([...transportSteps].some((step) => !contract.steps.some((route) => route.step === step))) {
+    throw new Error('Transport recovery must name a sealed discovery route.');
+  }
   return {
+    transportSteps,
     environment(step: string) {
       const route = contract.steps.find((item) => item.step === step);
       if (!route) return null;

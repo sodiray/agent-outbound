@@ -1,4 +1,4 @@
-import { assessSliceToolFailures, contactRetryMs, readPendingToolOriginals, readRetryWindows, saveToolStops } from '../orchestrator/pipeline/factory-tool-errors.js';
+import { assessSliceToolFailures, contactRetryMs, readPendingToolOriginals, readRetryWindows, readTransportCooldowns, saveToolStops } from '../orchestrator/pipeline/factory-tool-errors.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -69,6 +69,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
   const ordinaryDiscovery = !policy.contact_gap_ms && (process.env.AGENCY_MONID_TRANSPORT ?? 'http') === 'http'
     && !process.env.AGENCY_MONID_RECOVERY_DIR && !process.env.AGENCY_RATE_LIMIT_CONFIG;
   const discovery = ordinaryDiscovery ? factoryDiscovery(listDir,steps) : null;
+  const transportSteps = discovery?.transportSteps ?? new Set<string>();
   const verifier = factoryVerification(listDir,steps,contacts);
   if ([...contacts].some((id) => !steps.some((step) => step.id === id))) throw new Error('Unknown factory_run contact step.');
   const isolation = assertListAccessForMutation(listDir);
@@ -87,9 +88,16 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
       ? (db.prepare('SELECT COALESCE(MAX(id),0) AS id FROM stage_transitions').get() as { id: number }).id : 0,
   }))());
   const backlog = (attempted: Set<string>, count: number, cohort: Set<string> | null, queued: Map<string, number>) => read((db) => {
+    const sealedSteps = [...transportSteps].map((step) => `'${step.replaceAll("'", "''")}'`).join(',') || 'NULL';
+    const transportEvidence = (source: string) => `AND NOT EXISTS (
+      SELECT 1 FROM pipeline_events t WHERE t.record_id=${source}.record_id AND t.step_id=${source}.step_id
+      AND t.step_id IN (${sealedSteps})
+      AND (t.reason='deferred:tool_error:provider_transport' OR t.reason GLOB 'deferred:tool_error:provider_transport:*')
+      AND t.occurred_at>=${source}.occurred_at)`;
     const fenced = hasFactoryTable(db, 'refusals') ? `AND NOT EXISTS (
       SELECT 1 FROM refusals f WHERE f.record_id=r._row_id
         AND f.code IN ('monid_ack_pending','monid_lease_expired')
+        ${transportEvidence('f')}
         AND NOT EXISTS (SELECT 1 FROM pipeline_events p WHERE p.record_id=r._row_id AND p.step_id=f.step_id
           AND p.passed=1 AND p.occurred_at>f.occurred_at)
     )` : '';
@@ -98,6 +106,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         AND e.step_id IN (${contactParams.map(() => '?').join(',')})
         AND lower(e.error) NOT LIKE '%spend ledger: cap%'
         AND lower(e.error) NOT LIKE '%wallet guard:%'
+        ${transportEvidence('e')}
         AND NOT EXISTS (
           SELECT 1 FROM pipeline_events p WHERE p.record_id=r._row_id AND p.step_id=e.step_id
             AND p.passed=1 AND p.occurred_at>e.occurred_at
@@ -108,7 +117,11 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
       ORDER BY r.updated_at,r._row_id
     `).all(...contactParams) as (Id & Record<string, unknown>)[];
     const asOf = new Date().toISOString();
+    const transportRows = readTransportCooldowns(db,asOf);
+    const recoverable = new Set(transportRows.filter(({ step_id, wake_at }) => transportSteps.has(step_id) && wake_at <= asOf)
+      .map(({ record_id, step_id }) => JSON.stringify([record_id,step_id])));
     const cooling = new Set([...readRetryWindows(db, asOf, stepIds), ...readPendingToolOriginals(db, asOf, stepIds)]
+      .filter(({ record_id, step_id }) => !recoverable.has(JSON.stringify([record_id,step_id])))
       .map(({ record_id }) => record_id));
     const candidates = filterRecordsForCanary(rows.filter((row) => (!cohort || cohort.has(row._row_id)) && !attempted.has(row._row_id) && !cooling.has(row._row_id)), isolation)
       .filter(({ _row_id }) => !hasUnapprovedPipelineReview({ db, recordId: _row_id, reviewIds }));
@@ -335,8 +348,16 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
             await sleep(next - Date.now());
             continue;
           }
-          if (transport.detail) {
-            const paused = await pauseForProvider(transport.detail);
+          const nextTransport = supervision && transportSteps.size ? read((db) => {
+            const now = new Date().toISOString();
+            const scoped = new Set((db.prepare(`SELECT r._row_id FROM records r WHERE ${inScope} AND NOT (${clearWhere(db)})`).all() as Id[])
+              .map(({ _row_id }) => _row_id));
+            return readTransportCooldowns(db,now).filter(({record_id,step_id,wake_at}) =>
+              transportSteps.has(step_id) && scoped.has(record_id) && !attempted.has(record_id) && wake_at > now)
+              .map(({wake_at}) => wake_at).sort()[0];
+          }) : undefined;
+          if (nextTransport || transport.detail) {
+            const paused = await pauseForProvider(nextTransport ? `Next original-only contact readback at ${nextTransport}.` : transport.detail);
             if (paused) return paused;
             continue;
           }
@@ -426,15 +447,24 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
           if (stall) throw new Error(`Factory run stalled at ${stall.stage}; admission is paused.`);
           return withSingleToolAttempt(execute);
         };
+        const scopeIds = new Set(scope.map(({_row_id}) => _row_id));
+        const retryAt = new Date().toISOString();
+        const transportRecovery = transportSteps.size ? read((db) => new Map(readTransportCooldowns(db,retryAt)
+          .filter(({record_id,step_id,wake_at}) => scopeIds.has(record_id) && transportSteps.has(step_id) && wake_at <= retryAt)
+          .map((row) => [row.record_id,row]))) : undefined;
         const pipeline = await runPipelineDataflow({
           listDir, where: `_row_id IN (${idsSql(scope)})`,
+          factoryTransport: {steps:transportSteps, rows:transportRecovery},
           factoryAdmission: (stepId, execute) => {
             if (stepId === verifier?.step) return withFactoryQueue(verificationQueue, () => {
               verifier.assertCurrent();
               return verifyMoving(execute);
             },policy.contact_gap_ms,undefined,listDir);
             const routeEnv = discovery?.environment(stepId);
-            if (routeEnv) return withCommandEnvironment({...commandEnv, ...routeEnv}, () => verifyMoving(execute));
+            if (routeEnv) return withCommandEnvironment({...commandEnv, ...routeEnv,
+              AO_FACTORY_TRANSPORT_RECOVERY_IDS: JSON.stringify([...transportRecovery?.values() ?? []]
+                .filter(({step_id}) => step_id === stepId).map(({record_id}) => record_id)),
+            }, () => verifyMoving(execute));
             return contacts.has(stepId) ? withFactoryQueue(contactQueue,() => verifyMoving(execute),
               policy.contact_gap_ms,undefined,listDir) : verifyMoving(execute);
           },
@@ -470,6 +500,11 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         for (const error of errors) if (error.category === 'lock_wait' && error.wake_at) {
           contactRetries.set(error.record_id, Date.parse(error.wake_at));
           attempted.delete(error.record_id);
+        }
+        for (const error of errors) if (error.transport_attempt) {
+          attempted.delete(error.record_id);
+          line({event:'transport_cooldown',record_id:error.record_id,step:error.step,
+            attempt_count:error.transport_attempt,next_eligible_at:error.wake_at});
         }
         const current = reportSlice(pipeline, yields, finding.deferred, scope, arrivals);
         const refusals = 'refusals' in pipeline ? pipeline.refusals : [];

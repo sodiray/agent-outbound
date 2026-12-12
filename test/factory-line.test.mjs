@@ -1897,3 +1897,93 @@ test('supervisor applies a staged release only after settlement and retains scop
     assert.match(output.stderr,fail?/release a012345 failed.*previous release retained/:/installed a012345 at .*resumed/);
   }
 });
+
+test('transport receipts use 5, 15, 45-minute custody retries and keep unrelated paid work fenced', async (t) => {
+  const {readTransportCooldowns,transportWake} = await import('../dist/orchestrator/pipeline/factory-tool-errors.js');
+  const contact = {id:'find_contact',kind:'enrich',action:'tool_call',
+    tool:{server:'fixture',tools:['FIND'],effect:{class:'data_lookup'}},
+    inputs:{},outputs:{fixture_tool:{type:'string',description:'Fixture result.'}}};
+  const downstream = {...contact,id:'downstream',depends_on:['find_contact'],
+    tool:{server:'fixture',tools:['LATER'],effect:{class:'data_lookup'}},outputs:{later_result:{type:'string',description:'Later output.'}}};
+  const list=fixture(t,[contact,downstream],[{_row_id:'row'}]);
+  const tool=join(list,'tool.mjs');
+  writeFileSync(tool,`import {existsSync} from 'node:fs'; const file=${JSON.stringify(join(list,'recover'))};
+if (process.argv[2] === 'later') { console.log(JSON.stringify({later_result:'after'})); }
+else if (existsSync(file)) { console.log(JSON.stringify({fixture_tool:'recovered'})); }
+else { console.error('fetch failed'); process.exitCode=1; }`);
+  writeFileSync(join(list,'mcp.json'),JSON.stringify({mcpServers:{fixture:{type:'command',command:process.execPath,
+    args:[tool],tools:[{slug:'FIND',invoke:{argv:['find'],result:'stdout_json'}},{slug:'LATER',invoke:{argv:['later'],result:'stdout_json'}}]}}}));
+  const steps=new Set(['find_contact']);
+  const admitted=[];
+  const run=(clock,rows) => runPipelineDataflow({listDir:list,clock,
+    factoryTransport:{steps,rows},
+    factoryAdmission:(step,load)=>{ admitted.push(step); return load(); },
+  });
+  const begin='2026-12-12T03:00:00.000Z';
+  const initial=await run(begin);
+  assert.equal(initial.tool_failures?.[0]?.category,'provider_transport',JSON.stringify(initial.errors));
+  const first=inspect(list,(db)=>readTransportCooldowns(db,begin)[0]);
+  assert.equal(first.attempt_count,1);
+  assert.equal(first.wake_at,'2026-12-12T03:05:00.000Z');
+  await run('2026-12-12T03:04:59.000Z');
+  assert.deepEqual(admitted,['find_contact']);
+  await run(first.wake_at,new Map([['row',first]]));
+  const second=inspect(list,(db)=>readTransportCooldowns(db,first.wake_at)[0]);
+  assert.equal(second.attempt_count,2);
+  assert.equal(second.wake_at,'2026-12-12T03:20:00.000Z');
+  await run(second.wake_at,new Map([['row',second]]));
+  const third=inspect(list,(db)=>readTransportCooldowns(db,second.wake_at)[0]);
+  assert.equal(third.attempt_count,3);
+  assert.equal(third.wake_at,'2026-12-12T04:05:00.000Z');
+  assert.equal(transportWake(begin,9),'2026-12-12T09:00:00.000Z');
+  assert.deepEqual(admitted,['find_contact','find_contact','find_contact']);
+  const board=command(list,'status',list,'--transport','--as-of','2026-12-12T03:21:00Z','--json');
+  assert.deepEqual(JSON.parse(board.stdout).transport.rows,[{
+    rows:1,cooling_rows:1,eligible_rows:0,next_eligible_at:third.wake_at,
+  }]);
+  writeFileSync(join(list,'recover'),'complete');
+  await run(third.wake_at,new Map([['row',third]]));
+  assert.deepEqual(admitted,['find_contact','find_contact','find_contact','find_contact','downstream']);
+  assert.deepEqual(inspect(list,(db)=>readTransportCooldowns(db,third.wake_at)),[]);
+});
+
+test('bounded retry selects a due historical row and scopes original-only mode to its sealed command', (t) => {
+  const contact={id:'find_contact',kind:'enrich',action:'tool_call',
+    tool:{server:'fixture',tools:['FIND'],effect:{class:'data_lookup'}},
+    output_map:{fixture_tool:'fixture_tool'},outputs:{fixture_tool:{type:'string',description:'Fixture result.'}}};
+  const list=fixture(t,[contact],[{_row_id:'due'},{_row_id:'too-early'},{_row_id:'outside'}]);
+  const configPath=join(list,'outbound.yaml');
+  const config=JSON.parse(readFileSync(configPath,'utf8'));
+  config.factory_run={slice_rows:5,source_max_usd:0,daily_share_usd:1,wallets:['local'],contact_steps:['find_contact']};
+  writeFileSync(configPath,JSON.stringify(config));
+  writeFileSync(join(list,'.outbound/wallet-balances.json'),JSON.stringify([{wallet:'local',balance_usd:2,observed_at:new Date().toISOString()}]));
+  const action=join(list,'find.mjs');
+  writeFileSync(action,`import assert from 'node:assert/strict'; import {appendFileSync} from 'node:fs';
+assert.deepEqual(JSON.parse(process.env.AO_FACTORY_TRANSPORT_RECOVERY_IDS),['due']);
+appendFileSync(${JSON.stringify(join(list,'called'))},'GET\\n');
+console.log(JSON.stringify({fixture_tool:'recovered'}));`);
+  const loader=join(list,'loader.mjs');
+  writeFileSync(loader,'export {};');
+  const registry=join(list,'mcp.json');
+  writeFileSync(registry,JSON.stringify({mcpServers:{fixture:{type:'command',command:'node',args:[action],
+    tools:[{slug:'FIND',invoke:{argv:['contact'],result:'stdout_json'}}]}}}));
+  const binding=join(list,'binding.json');
+  writeFileSync(binding,JSON.stringify({list_dir:list,loader,
+    steps:[{step:'find_contact',server:'fixture',tool:'FIND',first_arg:'contact',program:action}],
+    transport_recovery:['find_contact'],
+    files:Object.fromEntries([loader,action,registry].map((file)=>[file,createHash('sha256').update(readFileSync(file)).digest('hex')]))}));
+  const now=Date.now();
+  const db=openListDb({listDir:list,readonly:false});
+  db.prepare("INSERT INTO pipeline_events(event_id,record_id,step_id,kind,passed,reason,occurred_at,wake_at) VALUES (?,?,'find_contact','enrich',0,'deferred:tool_error:provider_transport',?,?)")
+    .run('due-event','due',new Date(now-600_000).toISOString(),new Date(now+21_600_000).toISOString());
+  db.prepare("INSERT INTO pipeline_events(event_id,record_id,step_id,kind,passed,reason,occurred_at,wake_at) VALUES (?,?,'find_contact','enrich',0,'deferred:tool_error:provider_transport:retry:1',?,?)")
+    .run('early-event','too-early',new Date(now-20_000).toISOString(),new Date(now+280_000).toISOString());
+  db.close();
+  const result=spawnSync(process.execPath,[cli,'run',list,'--until','1','ready','--budget','1','--max-rows','2',
+    '--where',"business_name IN ('due','too-early')"],{encoding:'utf8',
+    env:{...process.env,AO_GLOBAL_ROOT:join(list,'global'),AO_FACTORY_DISCOVERY_BINDING:binding}});
+  assert.equal(result.status,0,result.stderr+result.stdout);
+  assert.equal(JSON.parse(result.stdout).result.ready,1);
+  assert.equal(readFileSync(join(list,'called'),'utf8'),'GET\n');
+  assert.equal(inspect(list,(db)=>db.prepare("SELECT fixture_tool FROM records WHERE _row_id='due'").get().fixture_tool),'recovered');
+});

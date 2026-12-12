@@ -6,12 +6,14 @@ type Db = Database.Database;
 export type ToolFailure = {
   category: string; retryable: boolean; wake_at: string | null; site_unreachable: boolean; sample: string; refusal?: RefusalCode; originalPending?: boolean; connectWait?: boolean; originDeferred?: boolean; rowTransport?: boolean;
 };
-export type SliceToolFailure = ToolFailure & { step: string; record_id: string };
+export type SliceToolFailure = ToolFailure & { step: string; record_id: string; transport_attempt?: number };
 type FaultEnvelope = { retryable?: unknown; category?: unknown; service?: unknown; failures?: { category?: unknown; service?: unknown }[] };
 const hours = 3_600_000;
 export const contactRetryMs = 10_000;
 export const isProviderTransportWait = (category: string) => category === 'provider_transport';
 export const custodyWake = (at: string) => new Date(Date.parse(at) + hours / 2).toISOString();
+export const transportWake = (at: string, attempt: number) =>
+  new Date(Date.parse(at) + Math.min(360, 5 * 3 ** (attempt - 1)) * 60_000).toISOString();
 export const toolErrorWake = (at: string) => new Date(Date.parse(at) + 6 * hours).toISOString();
 const dns = /^(?:dns(?:_.*)?|nxdomain|enotfound|eai_noname|err_name_not_resolved)$/i;
 const block = /^(?:http_403|http_429|.*bot[-_ ]?block.*)$/i;
@@ -112,6 +114,23 @@ export const readRetryWindows = (db: Db, asOf: string, stepIds: Set<string>, inc
     });
   }
   return [...rows.values()];
+};
+
+const transportReason = 'deferred:tool_error:provider_transport';
+export const readTransportCooldowns = (db: Db, asOf: string) => {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_events'").get()) return [];
+  const rows = db.prepare(`
+    SELECT e.record_id,e.step_id,e.reason,e.occurred_at,e.wake_at FROM pipeline_events e
+    WHERE e.occurred_at<=? AND e.passed=0 AND (e.reason=? OR e.reason GLOB ?)
+      AND NOT EXISTS (SELECT 1 FROM pipeline_events p WHERE p.record_id=e.record_id AND p.step_id=e.step_id
+        AND p.passed=1 AND COALESCE(p.reason,'') NOT LIKE 'skipped:%' AND p.occurred_at>e.occurred_at AND p.occurred_at<=?)
+    ORDER BY e.occurred_at,e.rowid
+  `).all(asOf,transportReason,`${transportReason}:*`,asOf) as (WakeRow & {reason:string})[];
+  const latest = new Map(rows.map((row) => [JSON.stringify([row.record_id,row.step_id]),row]));
+  return [...latest.values()].map(({reason,...row}) => {
+    const attempt_count = Number(/^deferred:tool_error:provider_transport:retry:(\d+)$/.exec(reason)?.[1] ?? 1);
+    return {...row,attempt_count,wake_at:reason.includes(':retry:') ? row.wake_at : transportWake(row.occurred_at,1)};
+  });
 };
 
 export const readPendingToolOriginals = (db: Db, asOf: string, stepIds: Set<string>) => {

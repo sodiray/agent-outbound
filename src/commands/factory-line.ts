@@ -2,7 +2,7 @@ import { factoryMonidAcks } from './factory-monid-acks.js';
 import { factoryMailboxRate } from './factory-mailboxes.js';
 import { readContactQueue, verificationQueue } from '../orchestrator/runtime/factory-queue.js';
 import { readSupervisor, supervisorLine } from './factory-supervisor-state.js';
-import { readRetryWindows } from '../orchestrator/pipeline/factory-tool-errors.js';
+import { readRetryWindows, readTransportCooldowns } from '../orchestrator/pipeline/factory-tool-errors.js';
 import { factoryLedgerDay } from './factory-budget.js';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
@@ -218,6 +218,15 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       yield: topics.includes('yield') ? yieldStatus(db, listDir, config, configDigest(listDir), asOf) : [],
       stage: [stageMetrics ?? { stage: selectedStage, waiting: null, evidence: 'unobserved' }, ...details, ...stageRefusals],
       supervisor: supervisor ? [supervisor] : [],
+      transport: (() => {
+        if (!topics.includes('transport')) return [];
+        const active = readTransportCooldowns(db,asOf);
+        const next = active.filter(({wake_at}) => wake_at > asOf).map(({wake_at}) => wake_at).sort()[0] ?? null;
+        return [{ rows:new Set(active.map(({record_id}) => record_id)).size,
+          cooling_rows:new Set(active.filter(({wake_at}) => wake_at > asOf).map(({record_id}) => record_id)).size,
+          eligible_rows:new Set(active.filter(({wake_at}) => wake_at <= asOf).map(({record_id}) => record_id)).size,
+          next_eligible_at:next }];
+      })(),
       queue: [{ queue: 'provider:contacts', ...contacts }, { queue:verificationQueue, ...verification }],
       summary: [
         ...stationed.filter(({ stage }) => stepIds.some(({ id }) => id === stage))
@@ -245,7 +254,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
 };
 
 const defaultTopics = ['summary'];
-export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor', 'queue', 'mailboxes', 'acks'];
+export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor', 'queue', 'mailboxes', 'acks', 'transport'];
 
 const statusDirectories = (list: string, all: boolean) => {
   const parent = resolveListDir(list || '.');

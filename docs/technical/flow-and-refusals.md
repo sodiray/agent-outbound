@@ -413,3 +413,9 @@ registry claims are outside the per-lane counts.
 A sealed factory discovery adapter binds a provider bucket when it claims a ticket. A second lane can hold a disjoint bucket, and conflicting claims retain FIFO order. An adapter can claim a configured alternative immediately when another lane holds its preferred bucket. If no alternative can enter, the ordinary FIFO path retains control. Legacy serial holders remain exclusive while older releases are in service. Provider rates and response budgets apply independently of the ticket.
 
 The contacts board shows grants and waiters per bucket. The hourly mailbox board counts distinct current mailbox values on fresh contact completions and reports each existing `contact_source` route. Evidence suffixes do not split a route, and a missing source is unattributed. The same mailbox can appear under multiple routes if separate records attribute it differently; the agency total is deduplicated independently.
+
+### Transport recovery on sealed discovery routes
+
+A sealed adapter can opt its contact step into original-only recovery. The first failed attempt records a five-minute cooldown. Unresolved readbacks extend it to 15, 45 and 135 minutes, then cap at six hours. The pipeline event and factory run receipt carry the attempt ordinal and wake time. The full board shows unresolved, cooling and eligible work. Older recorded provider-transport holds use their first five-minute boundary when the sealed adapter supports recovery.
+
+While a row is recovering, its native provider command reads the exact registry claim, checks terminal run and ledger evidence and can settle the original reservation. A cooled command performs GET-only work. An absent or ambiguous original, mismatched request or unknown billed cost keeps the row held. Once the exact result passes the existing native contact checks, the ordinary pipeline resumes downstream. Other rows can advance during the cooldown.
