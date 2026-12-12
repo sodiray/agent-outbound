@@ -1744,6 +1744,7 @@ test('sealed verification lane finishes while a distinct discovery lane holds th
     const mismatch=run();
     assert.notEqual(mismatch.status,0);
     assert.match(mismatch.stdout+mismatch.stderr,/digest changed/);
+    assert.ok((mismatch.stdout+mismatch.stderr).includes(tool));
     assert.equal(readFileSync(invoked,'utf8'),'verify-only\n');
   } finally {
     paused.resolve();
@@ -1798,7 +1799,8 @@ test('full status uses one shared hourly mailbox count, deduped across sibling l
 });
 
 test('supervisor applies a staged release only after settlement and retains scope on install or rollback', async (t) => {
-  for (const fail of [false,true]) {
+  for (const mode of ['approved','bad-receipt','undeclared']) {
+    const fail=mode!=='approved';
     const list = fixture(t,[{
       id:'lookup',kind:'enrich',action:'tool_call',inputs:['_row_id'],args_map:{id:'_row_id'},
       tool:{server:'fixture',tools:['LOOKUP'],effect:{class:'data_lookup'}},output_map:{found:'found'},
@@ -1841,6 +1843,8 @@ test('supervisor applies a staged release only after settlement and retains scop
     const digest=(bytes)=>createHash('sha256').update(bytes).digest('hex');
     const before='before\n';
     const after='after\n';
+    const configBefore=readFileSync(configPath,'utf8');
+    const configAfter=JSON.stringify({...config,canary:{...config.canary,pass_floor:0.9}});
     writeFileSync(wrapper,before);
     writeFileSync(candidate,'');
     writeFileSync(runner,`
@@ -1859,21 +1863,32 @@ test('supervisor applies a staged release only after settlement and retains scop
       const path=lane+'/bin/ao';
       if(mode==='rollback'){
         writeFileSync(path,${JSON.stringify(before)});
+        writeFileSync(lane+'/outbound.yaml',${JSON.stringify(configBefore)});
         appendFileSync(${JSON.stringify(logfile)},'rolled back\\n');
         process.exit(0);
       }
       if(!readFileSync(${JSON.stringify(logfile)},'utf8').includes('settled in-001')) process.exit(6);
       writeFileSync(path,${JSON.stringify(after)});
+      writeFileSync(lane+'/outbound.yaml',${JSON.stringify(configAfter)});
       appendFileSync(${JSON.stringify(logfile)},'install after settlement\\n');
-      if(${fail}) console.log('invalid readback');
+      if(${mode==='bad-receipt'}) console.log('invalid readback');
       else console.log(JSON.stringify({release,wrapper_after:${JSON.stringify(digest(after))},at:new Date().toISOString()}));
     `,{mode:0o700});
     const digestFile=(file)=>digest(readFileSync(file));
-    writeFileSync(join(stage,`${list.split('/').at(-1)}.supervisor-release.json`),JSON.stringify({
+    const manifestPath=join(stage,`${list.split('/').at(-1)}.supervisor-release.json`);
+    const manifest={
       protocol:1,release:'a012345',lane:list,before:digest(before),after:digest(after),candidate,installer,
       installer_sha256:digestFile(installer),runner_sha256:digestFile(runner),
       files:{'cli.js':digestFile(candidate),'commands/factory-run.js':digestFile(runner)},
-    }));
+      lane_config:mode==='undeclared' ? {} : {'outbound.yaml':{before:digest(configBefore),after:digest(configAfter)}},
+    };
+    writeFileSync(manifestPath,JSON.stringify({...manifest,lane_config:{
+      ...manifest.lane_config,'../../shared/tools/selector.mjs':{before:digest(before),after:digest(after)},
+    }}));
+    const refused=command(list,'release','stage','a012345','--lanes',list,'--stage-dir',stage);
+    assert.notEqual(refused.status,0);
+    assert.match(refused.stdout+refused.stderr,/shared\/tools\/selector\.mjs/);
+    writeFileSync(manifestPath,JSON.stringify(manifest));
     const scope="_row_id LIKE 'in-%'";
     const child=spawn(process.execPath,[cli,'run',list,'--until','3','ready','--until-total','3','--run-cap-usd','1',
       '--max-rows','3','--where',scope,'--keep-alive','--wallet-interval','0.05'],
@@ -1903,6 +1918,7 @@ test('supervisor applies a staged release only after settlement and retains scop
     const receipt=JSON.parse(readFileSync(join(dir,readdirSync(dir).find((name)=>name.endsWith('.outcome.json'))),'utf8'));
     assert.equal(receipt.status,fail?'failed':'installed');
     assert.equal(readFileSync(wrapper,'utf8'),fail?before:after);
+    assert.equal(readFileSync(configPath,'utf8'),fail?configBefore:configAfter);
     assert.match(output.stderr,fail?/release a012345 failed.*previous release retained/:/installed a012345 at .*resumed/);
   }
 });

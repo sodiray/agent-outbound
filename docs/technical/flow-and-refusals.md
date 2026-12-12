@@ -388,11 +388,15 @@ old and proposed wrapper digests. The supervisor installs only after the
 current slice settles, during a wallet or provider wait, between target
 runs, or before a normal exit. A staged maximum chain age makes healthy
 runs yield at the next slice boundary. It never interrupts an executing
-tool. Readback failure restores the old wrapper and retains the old
-runner. An unverifiable wrapper stops admission.
+tool. A release may also bind exact before and after digests for its lane's
+`outbound.yaml`, `lane.json` or `mcp.json`. Other targets are outside the
+lane manifest. Readback failure restores the old wrapper and config and
+retains the old runner. An unverifiable rollback stops admission.
 
 The live supervisor keeps its PID, lease protocol and aggregate progress.
-It loads the installed runner in the same process and carries the same
+It adopts the validated installed config digest and canary policy while
+it still holds the lane lease. An edit outside that boundary remains
+config drift. It loads the installed runner in the same process and carries the same
 cohort predicate and remaining tranche row and spend limits into the next
 run. An existing judgment stop still requires a decision. The process
 starts with its installed supervisor kernel, so changes to that kernel

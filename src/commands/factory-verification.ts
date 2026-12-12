@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { resolveToolWaterfall } from '../orchestrator/enrichment/actions/tool-call.js';
 import { readProviderRegistry } from '../orchestrator/lib/provider-registry.js';
+import { assertSealedFiles } from './factory-sealed-files.js';
 
 const binding = z.object({
   list_dir: z.string(),
@@ -32,13 +32,7 @@ export const factoryVerification = (listDir: string, steps: Record<string, unkno
     || !contract.files[registry] || !contract.files[contract.program]) {
     throw new Error('Factory verifier no longer matches the sealed single-command step.');
   }
-  const assertCurrent = () => {
-    for (const [path,sha] of Object.entries(contract.files)) {
-      if (!isAbsolute(path) || createHash('sha256').update(readFileSync(path)).digest('hex') !== sha) {
-        throw new Error('Factory verifier source or registry digest changed. Recheck the route binding.');
-      }
-    }
-  };
+  const assertCurrent = () => assertSealedFiles(contract.files,'Factory verifier');
   assertCurrent();
   return { step:contract.step, assertCurrent };
 };

@@ -33,8 +33,7 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
   if (!config.canary || !config.factory_run || !existsSync(getDbPath(listDir))) {
     throw new Error('Keep-alive requires an existing lane and its canary and factory_run policy.');
   }
-  const policy = config.canary;
-  const digest = configDigest(listDir);
+  const laneConfig = {policy:config.canary,digest:configDigest(listDir)};
   const stopSignal = new AbortController();
   const stop = () => stopSignal.abort();
   for (const signal of signals) process.on(signal, stop);
@@ -57,11 +56,11 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
       const checkpoint = () => {
         if (stopSignal.signal.aborted) return {reason:'interrupted',detail:'Operator signal received.'};
         if (lease.current && !lease.current.valid()) return {reason:'lock_lost',detail:'The lane lease ended unexpectedly.'};
-        if (configDigest(listDir) !== digest) return {reason:'config_drift',detail:'The lane config changed during supervision.'};
+        if (configDigest(listDir) !== laneConfig.digest) return {reason:'config_drift',detail:'The lane config changed during supervision.'};
         const db = openListDb({listDir,readonly:true});
         try {
           if (!hasFactoryTable(db,'canary_batches')) return null;
-          if (canaryState(db,policy,timestamp()).stopped) return {reason:'andon',detail:'Two failing canary batches. A named decision is required.'};
+          if (canaryState(db,laneConfig.policy,timestamp()).stopped) return {reason:'andon',detail:'Two failing canary batches. A named decision is required.'};
           const last = db.prepare(`SELECT seq FROM canary_batches WHERE verdict='fail'
             AND seq>COALESCE((SELECT MAX(through_seq) FROM canary_decisions),0) ORDER BY seq LIMIT 1`).get() as {seq:number}|undefined;
           return last ? {reason:'canary_fail',detail:`Canary batch ${last.seq} failed. A named decision is required.`} : null;
@@ -93,11 +92,13 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
         if (!pending || stopSignal.signal.aborted) return false;
         await acquire();
         if (!lease.current?.valid() || stopSignal.signal.aborted) return false;
+        if (configDigest(listDir) !== laneConfig.digest) return false;
         update({phase:'installing_release',waiting_since:undefined});
         const result = await applyFactoryRelease(listDir,pending,lease.current.owner);
         if (result.runner) {
           Object.assign(process.env,result.environment);
           worker.run = result.runner;
+          Object.assign(laneConfig,{digest:result.configSha,policy:result.policy});
         }
         const message = result.receipt
           ? `installed ${result.receipt.release} at ${result.receipt.at}${resumes ? ', resumed' : ''}`

@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -6,6 +5,7 @@ import { z } from 'zod';
 import { resolveToolWaterfall } from '../orchestrator/enrichment/actions/tool-call.js';
 import { readProviderRegistry } from '../orchestrator/lib/provider-registry.js';
 import { getGlobalRoot } from '../orchestrator/runtime/paths.js';
+import { assertSealedFiles } from './factory-sealed-files.js';
 
 const schema = z.object({
   list_dir: z.string(),
@@ -40,13 +40,7 @@ export const factoryDiscovery = async (listDir: string, steps: Record<string, un
       throw new Error(`Factory discovery no longer matches the sealed command for ${route.step}.`);
     }
   }
-  const assertCurrent = () => {
-    for (const [path, digest] of Object.entries(contract.files)) {
-      if (!isAbsolute(path) || createHash('sha256').update(readFileSync(path)).digest('hex') !== digest) {
-        throw new Error('Factory discovery source or registry digest changed.');
-      }
-    }
-  };
+  const assertCurrent = () => assertSealedFiles(contract.files,'Factory discovery');
   assertCurrent();
   const transportSteps = new Set(contract.transport_recovery ?? []);
   if ([...transportSteps].some((step) => !contract.steps.some((route) => route.step === step))) {
