@@ -419,3 +419,9 @@ The contacts board shows grants and waiters per bucket. The hourly mailbox board
 A sealed adapter can opt its contact step into original-only recovery. The first failed attempt records a five-minute cooldown. Unresolved readbacks extend it to 15, 45 and 135 minutes, then cap at six hours. The pipeline event and factory run receipt carry the attempt ordinal and wake time. The full board shows unresolved, cooling and eligible work. Older recorded provider-transport holds use their first five-minute boundary when the sealed adapter supports recovery.
 
 While a row is recovering, its native provider command reads the exact registry claim, checks terminal run and ledger evidence and can settle the original reservation. A cooled command performs GET-only work. An absent or ambiguous original, mismatched request or unknown billed cost keeps the row held. Once the exact result passes the existing native contact checks, the ordinary pipeline resumes downstream. Other rows can advance during the cooldown.
+
+### Sealed direct provider pools
+
+A lane adapter may give direct provider keys named slots alongside the existing contact provider. A request claims the least-loaded eligible key with budget headroom and queues its immutable alias in FIFO order. Endpoint pace belongs to that key, with independent key and account aggregate rates. A provider throttle halves just the throttled key's endpoint pace. The normal contact gate continues to consume the normalized result.
+
+The adapter reserves the configured vendor credit estimate in the existing ledger before sending, under key, account, lane, run and agency limits. An exact existing claim takes precedence over alternate transports and keys. A lost direct response retains its original reservation and prevents a replacement. Receipts carry transport and key alias. The full board shows per-key grants, waiters and attributed mailboxes in the last hour.

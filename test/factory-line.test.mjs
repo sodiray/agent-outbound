@@ -1754,19 +1754,25 @@ test('sealed verification lane finishes while a distinct discovery lane holds th
 test('full status uses one shared hourly mailbox count, deduped across sibling lanes', (t) => {
   const parent=fixture(t,[],[]);
   const asOf='2026-12-12T01:00:00Z';
+  const keyDb=new DatabaseSync(join(parent,'global','provider-key-pool.sqlite'));
+  keyDb.exec('CREATE TABLE tickets(id INTEGER,alias TEXT,route TEXT,lane TEXT,pid INTEGER,granted_ms INTEGER); CREATE TABLE pace(bucket TEXT,next_ms INTEGER,interval_ms INTEGER)');
+  keyDb.prepare("INSERT INTO tickets VALUES (1,'quickenrich_test','quickenrich_finder','north',?,1)").run(process.pid);
+  keyDb.prepare("INSERT INTO pace VALUES ('route:quickenrich_test:quickenrich_finder',0,6000)").run();
+  keyDb.close();
   for (const name of ['north','south']) {
     const list=join(parent,name);
     mkdirSync(list);
     writeFileSync(join(list,'outbound.yaml'),JSON.stringify({list:{name},pipeline:[]}));
     const db=openListDb({listDir:list,readonly:false});
-    ensureRecordColumns({db,columns:['lead_email','contact_source']});
+    ensureRecordColumns({db,columns:['lead_email','contact_source','contact_reason']});
     for (const [id,mail,at,reason] of [
       ['dup','Shared@fixture.example','2026-12-12T00:30:00Z',''],
       ['unique',`${name}@fixture.example`,'2026-12-12T00:35:00Z',''],
       ['old','old@fixture.example','2026-12-11T23:59:59Z',''],
       ['cached','memo@fixture.example','2026-12-12T00:35:00Z','memoization_hit'],
     ]) {
-      upsertRecord({db,row:{_row_id:id,business_name:id,lead_email:mail,contact_source:id==='dup' ? 'hunter_domain_search' : 'quickenrich_email_finder+site_people'}});
+      upsertRecord({db,row:{_row_id:id,business_name:id,lead_email:mail,contact_source:id==='dup' ? 'hunter_domain_search' : 'quickenrich_email_finder+site_people',
+        contact_reason:id==='unique' && name==='north' ? 'lookup [route=direct key=quickenrich_test]' : ''}});
       db.prepare(`INSERT INTO pipeline_events(event_id,record_id,step_id,kind,passed,reason,occurred_at)
         VALUES (?,?,'find_contact','enrich',1,?,?)`).run(id,id,reason,at);
     }
@@ -1780,10 +1786,13 @@ test('full status uses one shared hourly mailbox count, deduped across sibling l
     const board=JSON.parse(result.stdout);
     assert.equal(board.queue.rows[0].queue,'provider:contacts');
     assert.deepEqual(board.queue.rows[0].buckets,[]);
+    assert.deepEqual(board.provider_keys.rows,[{key_id:'quickenrich_test',route:'quickenrich_finder',
+      holders:'north',waiting:0,grants_per_minute:10,paced_until:'1970-01-01T00:00:00.000Z'}]);
     const rows=board.mailboxes.rows;
     assert.equal(rows.length,1);
     assert.equal(rows[0].mailboxes_per_hour,3);
     assert.equal(rows[0].lanes,2);
+    assert.deepEqual(rows[0].mailboxes_per_hour_by_key,{monid_default:2,quickenrich_test:1});
     assert.deepEqual(rows[0].mailboxes_per_hour_by_route,{hunter_domain_search:1,quickenrich_email_finder:2});
   }
 });

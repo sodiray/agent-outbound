@@ -1,3 +1,4 @@
+import { readDirectKeyPool } from './factory-direct-pool.js';
 import { factoryMonidAcks } from './factory-monid-acks.js';
 import { factoryMailboxRate } from './factory-mailboxes.js';
 import { readContactQueue, verificationQueue } from '../orchestrator/runtime/factory-queue.js';
@@ -254,7 +255,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
 };
 
 const defaultTopics = ['summary'];
-export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor', 'queue', 'mailboxes', 'acks', 'transport'];
+export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor', 'queue', 'mailboxes', 'acks', 'transport', 'provider_keys'];
 
 const statusDirectories = (list: string, all: boolean) => {
   const parent = resolveListDir(list || '.');
@@ -293,6 +294,7 @@ export const statusCommand = ({ list, all, flags, asOf, since, stage }: {
     }),
     as_of: stamp,
   }]));
+  if (topics.includes('provider_keys')) sections.provider_keys = {rows:readDirectKeyPool(),as_of:stamp};
   if (topics.includes('mailboxes')) sections.mailboxes = { rows:factoryMailboxRate(directories[0],timestamp),as_of:stamp };
   return { sections, alerted: reports.some((report) => report.alerted) };
 };
