@@ -1,3 +1,4 @@
+import { readContactQueue } from '../orchestrator/runtime/factory-queue.js';
 import { readSupervisor, supervisorLine } from './factory-supervisor-state.js';
 import { factoryLedgerDay } from './factory-budget.js';
 import { readPendingToolOriginals, readRetryWindows } from '../orchestrator/pipeline/factory-tool-errors.js';
@@ -119,6 +120,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
     const now = Date.parse(asOf);
     const run = factoryRunWindow(listDir, now);
     const supervisor = readSupervisor(listDir, now);
+    const contacts = readContactQueue();
     const hasStations = hasFactoryTable(db, 'stage_transitions');
     const observed = (hasStations ? db.prepare(`
       SELECT record_id,stage,entered_at,left_at,outcome,'observed' AS evidence FROM stage_transitions
@@ -227,6 +229,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
       yield: topics.includes('yield') ? yieldStatus(db, listDir, config, configDigest(listDir), asOf) : [],
       stage: [stageMetrics ?? { stage: selectedStage, waiting: null, evidence: 'unobserved' }, ...details, ...stageRefusals],
       supervisor: supervisor ? [supervisor] : [],
+      queue: [{ queue: 'provider:contacts', ...contacts }],
       summary: [
         ...stationed.filter(({ stage }) => stepIds.some(({ id }) => id === stage))
           .map(({ stage, waiting, oldest_age_min }) => ({ station: stage, waiting_or_status: waiting, oldest_min: oldest_age_min })),
@@ -235,7 +238,8 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
           ? `${flags.at(-1)?.flag === 'ANDON' ? 'ANDON' : `STALL ${flags[0]?.stage}`}${flags.length > 1 ? ` (+${flags.length - 1})` : ''}`
           : backlog.length ? 'BACKLOG' : 'clear' },
         ...(supervisor ? [{ station: 'Supervisor', waiting_or_status: supervisorLine(supervisor) }] : []),
-        { station: 'Canary', waiting_or_status: 'confidence' in canary
+        { station: 'Contacts FIFO', waiting_or_status: `depth ${contacts.depth} · waiting ${contacts.waiting} · holder ${contacts.holder ? `${contacts.holder.lane ?? 'unknown lane'} (PID ${contacts.holder.pid})` : 'none'}` },
+        { station: 'Canary' , waiting_or_status: 'confidence' in canary
           ? `c${canary.confidence} · ${Math.round(canary.fraction * 100)}% · next ${canary.next_in ?? '—'}` : 'off' },
       ],
     };

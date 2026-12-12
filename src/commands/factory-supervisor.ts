@@ -105,6 +105,12 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
                 args.progress(`waiting on wallet since ${state.waiting_since} · ${detail}\n`);
                 await wait(walletInterval);
               },
+              waitForProvider: async (detail) => {
+                update({phase:'waiting_provider',waiting_since:timestamp(),detail});
+                args.progress(`waiting on provider since ${state.waiting_since} · ${detail}\n`);
+                await wait(walletInterval);
+              },
+              providerReady: () => update({phase:'running',waiting_since:undefined,detail:undefined}),
               walletReady: () => {
                 update({phase:'running',waiting_since:undefined,detail:undefined});
                 args.progress('wallet floor cleared · resuming the same run\n');

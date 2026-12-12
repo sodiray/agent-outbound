@@ -2,10 +2,10 @@ import { factoryPreparation } from '../dist/orchestrator/pipeline/factory-prepar
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { estimateFactorySlice, factorySliceSpend } from '../dist/commands/factory-budget.js';
-import { classifyToolFailure } from '../dist/orchestrator/pipeline/factory-tool-errors.js';
+import { assessSliceToolFailures, classifyToolFailure } from '../dist/orchestrator/pipeline/factory-tool-errors.js';
 import { watchFactory } from '../dist/commands/factory-watch.js';
 import { readWalletObservations, refreshWalletObservations } from '../dist/commands/factory-observations.js';
-import { withFactoryQueue } from '../dist/orchestrator/runtime/factory-queue.js';
+import { contactQueue, readContactQueue, withFactoryQueue } from '../dist/orchestrator/runtime/factory-queue.js';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -903,7 +903,7 @@ test('keep-alive resumes the same wallet-gated run and starts fresh tranches to 
   assert.equal(status(list).slices,0);
   assert.match(command(list,'status',list).stdout,/supervisor alive since .* waiting on wallet since/);
   const source = spawn(process.execPath,['--input-type=module','-e',`
-    import { withFactoryQueue } from '${new URL('../dist/orchestrator/runtime/factory-queue.js',import.meta.url)}';
+    import { contactQueue, readContactQueue, withFactoryQueue } from '${new URL('../dist/orchestrator/runtime/factory-queue.js',import.meta.url)}';
     import { openListDb, upsertRecord } from '${new URL('../dist/orchestrator/runtime/db.js',import.meta.url)}';
     const listDir = process.argv[1];
     await withFactoryQueue('lane:'+listDir, async () => {
@@ -1192,6 +1192,7 @@ test('tool cooldowns persist, skip old work and stop only at a repeat or half of
       fs.appendFileSync('requests.log',label+'\\n');
       if (label !== 'ok') {
         if (label === 'broken') process.stderr.write('execution failed in command\\n');
+        else if (label === 'transport') process.stderr.write('fetch failed\\n');
         else process.stderr.write('(node:13) ExperimentalWarning: SQLite is an experimental feature and might change at any time\\n'
           +'(Use \`node --trace-warnings ...\` to show where the warning was created)\\n'
           +'retryable enrichment error: '+JSON.stringify({retryable:true,failures:[{service:'first_party',category:label}]}));
@@ -1209,11 +1210,15 @@ test('tool cooldowns persist, skip old work and stop only at a repeat or half of
         .run('r-000', 'retryable enrichment error: '+JSON.stringify({retryable:true,failures:[{category:plan.custody ? 'monid_ack_pending' : 'http_521'}]}),new Date().toISOString());
       db.close();
     }
-    const result = command(list,'run',list,'--until','50','ready','--budget','1','--max-rows',String(plan.max ?? labels.length));
+    const flags = plan.transport
+      ? ['--keep-alive','--until-total','3','--run-cap-usd','1','--wallet-interval','0.02'] : ['--budget','1'];
+    const result = command(list,'run',list,'--until','50','ready',...flags,'--max-rows',String(plan.max ?? labels.length));
     assert.ok(result.stdout, kind+' '+result.stderr);
     const payload = JSON.parse(result.stdout).result;
-    assert.ok(payload?.logfile, kind+' '+result.stdout+' '+result.stderr);
-    const events = readFileSync(payload.logfile,'utf8').trim().split('\n').map(JSON.parse);
+    const logfile = payload?.logfile ?? (plan.transport ? readdirSync(join(list,'.outbound/logs'))
+      .filter((name) => name.startsWith('factory-run-')).map((name) => join(list,'.outbound/logs',name))[0] : undefined);
+    assert.ok(logfile, kind+' '+result.stdout+' '+result.stderr);
+    const events = readFileSync(logfile,'utf8').trim().split('\n').map(JSON.parse);
     return {list,result,payload,events};
   };
   const mixed = runCase('mixed', ['http_521','connect_timeout','http_429','und_err_socket','ok','ok','ok','ok']);
@@ -1250,6 +1255,11 @@ test('tool cooldowns persist, skip old work and stop only at a repeat or half of
   assert.equal(skip.payload.stop,'max_rows',skip.result.stderr);
   assert.equal(skip.payload.slices,2);
   assert.doesNotMatch(readFileSync(join(skip.list,'requests.log'),'utf8'),/http_521/);
+  const provider = runCase('provider pause', ['transport','ok','ok','ok'], {transport:true});
+  assert.equal(provider.payload.stop, 'until_total', provider.result.stderr);
+  assert.equal(provider.events.filter(({event}) => event === 'provider_wait').length, 1);
+  assert.equal(provider.events.filter(({event}) => event === 'provider_resume').length, 1);
+  assert.deepEqual(readFileSync(join(provider.list,'requests.log'),'utf8').trim().split('\n'), ['transport','ok','ok','ok']);
   const custody = runCase('pending original', ['monid_ack_pending','ok','ok','ok','ok','ok'], {custody:true,max:5});
   assert.equal(custody.payload.stop,'max_rows',custody.result.stderr);
   assert.doesNotMatch(readFileSync(join(custody.list,'requests.log'),'utf8'),/monid_ack_pending/);
@@ -1399,4 +1409,91 @@ test('an expect-only config change keeps native tool memos fresh', (t) => {
   assert.equal(command(list, 'pipeline', list).status, 0);
   assert.deepEqual(hash(), before);
   assert.equal(readFileSync(join(list, 'memo.calls'), 'utf8'), 'called\n');
+});
+
+
+test('contact FIFO timeouts defer before any tool call and stop only on two fully deferred slices', async (t) => {
+  const list = fixture(t, [], []);
+  const previous = process.env.AO_GLOBAL_ROOT;
+  process.env.AO_GLOBAL_ROOT = join(list, 'global');
+  t.after(() => {
+    if (previous === undefined) delete process.env.AO_GLOBAL_ROOT;
+    else process.env.AO_GLOBAL_ROOT = previous;
+  });
+  const hold = Promise.withResolvers();
+  const holder = withFactoryQueue(contactQueue, async () => hold.promise, 0, 5000, '/test/food');
+  const calls = [];
+  const waiter = withFactoryQueue(contactQueue, async () => calls.push('should not run'), 0, 25, '/test/mep');
+  try {
+    const observed = readContactQueue();
+    assert.equal(observed.depth, 2);
+    assert.equal(observed.waiting, 1);
+    assert.equal(observed.holder.lane, 'food');
+    const failure = await waiter.catch((error) => error);
+    assert.deepEqual(calls, []);
+    assert.equal(refusalCode(failure.message), 'lock_wait');
+    const row = { record_id: 'one', step: 'find_contact', category: 'lock_wait',
+      sample: failure.message, retryable: true, site_unreachable: false, wake_at: new Date().toISOString() };
+    const mixed = assessSliceToolFailures([row], 2, new Set());
+    const first = assessSliceToolFailures([row], 1, mixed.categories);
+    assert.equal(first.repeatedQueue, undefined);
+    assert.deepEqual(first.deferred.categories, { lock_wait: 1 });
+    assert.equal(assessSliceToolFailures([row], 1, first.categories).repeatedQueue, row);
+    assert.equal(assessSliceToolFailures([row], 2, first.categories).repeatedQueue, undefined);
+  } finally {
+    hold.resolve();
+    await holder;
+  }
+  await withFactoryQueue(contactQueue, async () => calls.push('admitted'), 0, 200, '/test/mep');
+  assert.deepEqual(calls, ['admitted']);
+  assert.equal(readContactQueue().depth, 0);
+});
+
+test('command exits preserve actionable stderr and do not turn a custody fence into a replacement', async () => {
+  const { executeJsonCommand } = await import('../dist/orchestrator/runtime/providers/command.js');
+  const caught = await executeJsonCommand({ command: process.execPath, argv: ['-e',
+    'console.error("(node:123) ExperimentalWarning: fake");console.error("Monid submit is awaiting an acknowledged run ID; reconcile the existing submission");process.exit(1)'],
+    label: 'Command provider "lane" tool "FIND_CONTACT"',
+  }).catch((error) => error);
+  assert.doesNotMatch(caught.message, /ExperimentalWarning/);
+  assert.match(caught.message, /exited with 1.*reconcile the existing submission/);
+  const failure = classifyToolFailure(caught.message, new Date().toISOString());
+  assert.equal(failure.refusal, undefined);
+  assert.equal(failure.category, 'tool_failure');
+  assert.equal(failure.originalPending, true);
+  const transport = classifyToolFailure('Command provider "lane" tool "FIND_CONTACT" exited with 1. stderr: fetch failed', new Date().toISOString());
+  assert.equal(transport.category, 'provider_transport');
+  assert.equal(assessSliceToolFailures([{ ...transport, step: 'find_contact', record_id: 'one' }], 1, new Set()).transportWait?.sample, transport.sample);
+});
+
+
+test('a second contact process gets a larger FIFO wait without raising concurrency', async (t) => {
+  const list = fixture(t, [], []);
+  const script = new URL('../dist/orchestrator/runtime/factory-queue.js', import.meta.url).href;
+  const previous = process.env.AO_GLOBAL_ROOT;
+  process.env.AO_GLOBAL_ROOT = join(list, 'global');
+  t.after(() => {
+    if (previous === undefined) delete process.env.AO_GLOBAL_ROOT;
+    else process.env.AO_GLOBAL_ROOT = previous;
+  });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { contactQueue, withFactoryQueue } from ${JSON.stringify(script)};
+    await withFactoryQueue(contactQueue, async () => {
+      process.stdout.write('holding');
+      process.stdin.resume();
+      await new Promise((resolve) => process.stdin.once('end', resolve));
+    }, 0, 5000, 'health');
+  `], { env: process.env });
+  try {
+    await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('error', reject); });
+    const start = Date.now();
+    const release = sleep(240).then(() => child.stdin.end());
+    await withFactoryQueue(contactQueue, async () => {
+      assert.ok(Date.now() - start >= 200);
+    }, 200, 200, 'mep');
+    await release;
+  } finally {
+    child.stdin.end();
+    if (child.exitCode === null) await new Promise((resolve) => child.once('exit', resolve));
+  }
 });

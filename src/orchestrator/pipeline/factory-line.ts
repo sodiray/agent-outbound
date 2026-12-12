@@ -1,3 +1,4 @@
+import { contactQueueWait } from '../runtime/factory-queue.js';
 import { createHash, randomInt } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -14,7 +15,8 @@ export const refusalCodes = [
 ] as const;
 export type RefusalCode = typeof refusalCodes[number];
 export type Refusal = { code: RefusalCode; count: number; detail: string };
-export const isLaneRefusal = (code: string) => ['spend_cap', 'wallet_floor', 'rate_limited', 'lock_wait'].includes(code);
+export const isLaneRefusal = (code: string, detail = '') => ['spend_cap', 'wallet_floor', 'rate_limited'].includes(code)
+  || (code === 'lock_wait' && !contactQueueWait(detail));
 
 const denialPatterns: Record<RefusalCode, RegExp> = {
   spend_cap: /spend ledger: cap |spend_cap|budget_exceeded|(?:LLM(?: token)?|Tool) budget exceeded|budget ceiling exceeded|^skipped:enrichment_ceiling$/i,
@@ -26,7 +28,12 @@ const denialPatterns: Record<RefusalCode, RegExp> = {
   lock_wait: /lock_wait|spend ledger: busy;|timed out waiting for .*lock/i,
 };
 
-export const refusalCode = (reason: string) => refusalCodes.find((code) => denialPatterns[code].test(reason));
+export const refusalCode = (reason: string) => refusalCodes.find((code) => {
+  if (code.startsWith('monid_') && /Command provider [^\n]*? exited with /i.test(reason)) {
+    return reason.trim().endsWith(`stderr: ${code}`);
+  }
+  return denialPatterns[code].test(reason);
+});
 export const hasFactoryTable = (db: Db, table: string) => Boolean(
   db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table),
 );
@@ -103,7 +110,7 @@ export const configDigest = (listDir: string) => createHash('sha256').update(JSO
 )).digest('hex');
 
 export const persistRefusal = (db: Db, recordId: string, stepId: string, code: RefusalCode, reason: string, at: string, runId: string) => {
-  const detail = reason.split(/\r?\n/).find((line) => line.trim())?.trim() || code;
+  const detail = reason.replace(/\s+/g, ' ').trim().slice(0, 6000) || code;
   const column = stepStatusColumn(stepId);
   db.transaction(() => {
     db.prepare('INSERT INTO refusals(record_id,step_id,code,detail,occurred_at,run_id) VALUES (?,?,?,?,?,?)')

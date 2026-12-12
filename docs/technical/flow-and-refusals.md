@@ -275,7 +275,7 @@ Row custody refusals defer the row and let other candidates proceed.
 An acknowledgement refusal records a wake time 30 minutes later. An
 unresolved original remains fenced until reconciliation. An isolated
 tool error defers with its retry window. Spend cap, wallet floor,
-provider-wide rate limits, lock wait and andon stop admission. Repeating
+provider-wide rate limits, lane writer lock failures and andon stop admission. Repeating
 tool or custody mechanisms on consecutive slices stop the bounded run.
 
 ## Tool failures and retry windows
@@ -321,3 +321,20 @@ operator signal stops the supervisor with its reason on the board. Only
 explicit canary review receipts may be written concurrently with an active
 supervisor under the Mission lane lock. An operator decision and a fresh
 invocation own any later restart.
+
+
+The contacts FIFO grants one batch at a time and preserves the provider
+pacing floor. Its admission wait grows with distinct queued processes,
+from two minutes to at most twelve. Status shows ticket depth and the
+current holder's lane and PID when recorded. A contact queue admission
+timeout occurs before the tool call. It cools the affected rows for ten
+seconds, lets other eligible rows advance first, and gives those rows a
+new FIFO ticket when they are selected again within the original bounds.
+Two consecutive slices entirely deferred by this mechanism stop the run.
+
+A provider transport fault pauses admission and records the pause and
+resume. A keep-alive owner yields the lane writer lease during that
+pause and re-reads the cohort after reacquiring it. This gives subsequent
+eligible work a paced retry opportunity. A command exit reports the
+child's stderr as a tool error. A command reporting an outstanding paid
+original still fences that original until exact reconciliation.

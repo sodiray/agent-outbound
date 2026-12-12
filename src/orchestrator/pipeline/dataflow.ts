@@ -1,5 +1,5 @@
 import { factoryPreparation } from './factory-preparation.js';
-import { classifyToolFailure, custodyWake, readPendingToolOriginals, readRetryWindows, toolErrorWake, type SliceToolFailure } from './factory-tool-errors.js';
+import { classifyToolFailure, contactRetryMs, custodyWake, readPendingToolOriginals, readRetryWindows, toolErrorWake, type SliceToolFailure } from './factory-tool-errors.js';
 import { countYieldDecision } from './yield-contracts.js';
 import { baselineFactoryClears, canaryState, configDigest, ensureFactorySchema, enterStation, isLaneRefusal, leaveStation, persistRefusal, refusalCode, refusalSummary, terminalArrival } from './factory-line.js';
 import { randomUUID } from 'node:crypto';
@@ -1838,8 +1838,8 @@ export const runPipelineDataflow = async ({
         const denial = mayRefuse ? failedTool ? failedTool.refusal : refusalCode(reason) : undefined;
         if (denial && denial !== 'review_hold') {
           persistRefusal(db, recordId, step.id, denial, reason, now, runId);
-          if (!isLaneRefusal(denial)) {
-            const wake_at = custodyWake(now);
+          if (!isLaneRefusal(denial, reason)) {
+            const wake_at = denial === 'lock_wait' ? new Date(Date.parse(now) + contactRetryMs).toISOString() : custodyWake(now);
             insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,
               kind: step.kind, passed: false, reason: `deferred:${denial}`, wake_at, occurred_at: now } });
             toolFailures.push({ step: step.id, record_id: recordId, category: denial, wake_at, retryable: true,
@@ -1860,7 +1860,8 @@ export const runPipelineDataflow = async ({
               return { ...persisted, dropped: true };
             }
           }
-          const wake_at = failedTool.wake_at ?? (factoryAdmission && !failedTool.site_unreachable ? toolErrorWake(now) : null);
+          const wake_at = failedTool.originalPending ? custodyWake(now)
+            : failedTool.wake_at ?? (factoryAdmission && !failedTool.site_unreachable ? toolErrorWake(now) : null);
           if (!failedTool.site_unreachable) toolFailures.push({ step: step.id, record_id: recordId, ...failedTool, wake_at });
           if (wake_at) {
             insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,

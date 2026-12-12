@@ -29,7 +29,7 @@ const unlessMissing = <T>(read: () => T, fallback: T) => {
 };
 
 const byTime = (a: Hit, b: Hit) => Date.parse(a.at) - Date.parse(b.at);
-const journalHits = (listDir: string, since: number, want: (condition: Condition) => boolean, acceptsRefusal: (code: string) => boolean): Hit[] => {
+const journalHits = (listDir: string, since: number, want: (condition: Condition) => boolean, acceptsRefusal: (code: string, note?: Row) => boolean): Hit[] => {
   const dir = getLogsDir(listDir);
   return unlessMissing(() => readdirSync(dir), []).flatMap((file) => {
     const runId = /^factory-run-([a-f0-9-]+)\.jsonl$/.exec(file)?.[1];
@@ -45,7 +45,7 @@ const journalHits = (listDir: string, since: number, want: (condition: Condition
       output.push({ condition: 'run-end', at: String(stop.at), result: { run: { ...stop, run_id: runId }, final_slice } });
     }
     if (want('refusal')) {
-      const refusal = notes.find((note) => note.event === 'refusal' && Date.parse(String(note.at)) >= since && acceptsRefusal(String(note.code)));
+      const refusal = notes.find((note) => note.event === 'refusal' && Date.parse(String(note.at)) >= since && acceptsRefusal(String(note.code), note));
       if (refusal) output.push({ condition: 'refusal', at: String(refusal.at), result: { refusal } });
     }
     return output;
@@ -77,7 +77,8 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
   if (!Number.isFinite(cutoff)) throw new Error('Invalid --since. Use an ISO timestamp or a duration such as 1h.');
   const eligibleCodes = [...refusalCodes, 'tool_error'].filter((key) =>
     (!code || code === key) && (condition !== 'any' || isLaneRefusal(key) || key === 'tool_error'));
-  const acceptsRefusal = (key: string) => eligibleCodes.some((entry) => entry === key);
+  const acceptsRefusal = (key: string, note?: Row) => eligibleCodes.some((entry) => entry === key)
+    && (condition !== 'any' || !note || note.scope === 'lane' || isLaneRefusal(key, String(note.detail ?? '')) || key === 'tool_error');
   const sinceIso = new Date(cutoff).toISOString();
   const anySince = condition === 'any' ? sinceIso : null;
   const board = (flags: string[]) => statusCommand({ list: listDir, all: false, flags, asOf: '', since: '1h', stage: '' }).sections;
@@ -108,7 +109,7 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
         }
       }
       if (want('refusal') && eligibleCodes.length && hasFactoryTable(db, 'refusals')) {
-        const refusal = db.prepare(`SELECT * FROM refusals WHERE julianday(occurred_at)>=julianday(?) AND code IN (${eligibleCodes.map(() => '?').join(',')}) ORDER BY julianday(occurred_at),id LIMIT 1`)
+        const refusal = db.prepare(`SELECT * FROM refusals WHERE julianday(occurred_at)>=julianday(?) AND (${condition === 'any' ? `code<>'lock_wait' OR record_id='' OR detail NOT LIKE '%timed out waiting for factory queue "provider:contacts"%'` : '1'}) AND code IN (${eligibleCodes.map(() => '?').join(',')}) ORDER BY julianday(occurred_at),id LIMIT 1`)
           .get(sinceIso, ...eligibleCodes) as Row | undefined;
         if (refusal) hits.push({ condition: 'refusal', at: String(refusal.occurred_at), result: { refusal } });
       }

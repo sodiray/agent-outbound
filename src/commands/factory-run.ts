@@ -1,4 +1,5 @@
-import { assessSliceToolFailures, readPendingToolOriginals, readRetryWindows, saveToolStops } from '../orchestrator/pipeline/factory-tool-errors.js';
+import { assessSliceToolFailures, contactRetryMs, readPendingToolOriginals, readRetryWindows, saveToolStops } from '../orchestrator/pipeline/factory-tool-errors.js';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,7 +12,7 @@ import { filterRecordsForCanary, assertListAccessForMutation } from '../orchestr
 import { committedWhere, inPlayWhere, openListDb } from '../orchestrator/runtime/db.js';
 import { getLogsDir, resolveListDir } from '../orchestrator/runtime/paths.js';
 import { withCommandEnvironment } from '../orchestrator/runtime/providers/command-process.js';
-import { withFactoryQueue } from '../orchestrator/runtime/factory-queue.js';
+import { contactQueue, contactQueueWait, withFactoryQueue } from '../orchestrator/runtime/factory-queue.js';
 import { runSourcing } from '../orchestrator/sourcing/runner.js';
 import { assertFactoryRunning, statusCommand } from './factory-line.js';
 import { deriveStations } from './factory-history.js';
@@ -28,6 +29,8 @@ export type RunSupervision = {
   slice: (ready: number) => void;
   waitForWallet: (detail: string) => Promise<void>;
   walletReady: () => void;
+  waitForProvider: (detail: string) => Promise<void>;
+  providerReady: () => void;
 };
 type RunRefusal = { code: RefusalCode; detail: string };
 const money = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
@@ -76,7 +79,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
     through: hasFactoryTable(db, 'stage_transitions')
       ? (db.prepare('SELECT COALESCE(MAX(id),0) AS id FROM stage_transitions').get() as { id: number }).id : 0,
   }))());
-  const backlog = (attempted: Set<string>, count: number, cohort: Set<string> | null) => read((db) => {
+  const backlog = (attempted: Set<string>, count: number, cohort: Set<string> | null, queued: Map<string, number>) => read((db) => {
     const fenced = hasFactoryTable(db, 'refusals') ? `AND NOT EXISTS (
       SELECT 1 FROM refusals f WHERE f.record_id=r._row_id
         AND f.code IN ('monid_ack_pending','monid_lease_expired')
@@ -118,7 +121,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
       `).iterate() as Iterable<{ record_id: string; stage: string }>;
       for (const station of observed) admitStation(station);
     }
-    return candidates.sort((a, b) => (rank.get(b._row_id) ?? -1) - (rank.get(a._row_id) ?? -1)).slice(0, count);
+    return candidates.sort((a, b) => Number(queued.has(a._row_id)) - Number(queued.has(b._row_id))
+      || (rank.get(b._row_id) ?? -1) - (rank.get(a._row_id) ?? -1)).slice(0, count);
   });
   const scopeArrivals = (scope: Id[], through: number) => read((db) => {
     if (!hasFactoryTable(db, 'stage_transitions')) return [];
@@ -214,8 +218,9 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
       line({ event: 'start', preparation, target: until, already_ready: snapshot.ready, ...(selection.cohort ? { cohort:cohortReceipt() } : {}) });
       const attempted = new Set<string>();
       const priorCategories = new Set<string>();
+      const contactRetries = new Map<string, number>();
       const recordRefusal = (refusal: RunRefusal) => {
-        line({ event: 'refusal', ...refusal });
+        line({ event: 'refusal', scope: 'lane', ...refusal });
         const db = openListDb({ listDir, readonly: false });
         try { persistRefusal(db, '', '', refusal.code, refusal.detail, new Date().toISOString(), runId); }
         finally { db.close(); }
@@ -279,14 +284,49 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
           await supervision.waitForWallet(refusal.detail);
         }
       };
+      const transport = { detail: '' };
+      const pauseForProvider = async (detail: string) => {
+        observation.finish?.();
+        observation.finish = undefined;
+        await supervision?.release();
+        line({ event: 'provider_wait', detail });
+        if (supervision) await supervision.waitForProvider(detail);
+        else {
+          progress(`waiting on provider · ${detail}\n`);
+          await sleep(3 * contactRetryMs);
+        }
+        await supervision?.acquire();
+        const resumed = checkpoint();
+        if (resumed) return complete(resumed.reason, undefined, resumed.detail);
+        selection.cohort = readCohort();
+        observation.finish = observeFactoryRun(listDir, runId);
+        line({ event: 'provider_resume', cohort: cohortReceipt() });
+        supervision?.providerReady();
+        return null;
+      };
       while (state.ready < until && state.considered < maxRows) {
         const interrupt = checkpoint();
         if (interrupt) return complete(interrupt.reason, undefined, interrupt.detail);
         const size = Math.min(policy.slice_rows, maxRows - state.considered, until - state.ready);
-        const existing = backlog(attempted, size, selection.cohort);
+        const existing = backlog(attempted, size, selection.cohort, contactRetries);
         const short = size - existing.length;
         const toSource = canSource ? short : 0;
-        if (!existing.length && !toSource) return complete('no_candidates');
+        if (!existing.length && !toSource) {
+          const next = Math.min(...contactRetries.values());
+          if (next > Date.now() && Number.isFinite(next)) {
+            const detail = 'Waiting to rejoin the shared contact FIFO.';
+            line({ event: 'contact_queue_wait', detail, wake_at: new Date(next).toISOString() });
+            progress(`${detail} Next attempt after ${new Date(next).toISOString()}\n`);
+            await sleep(next - Date.now());
+            continue;
+          }
+          if (transport.detail) {
+            const paused = await pauseForProvider(transport.detail);
+            if (paused) return paused;
+            continue;
+          }
+          return complete('no_candidates');
+        }
         const estimate = estimateFor(existing, toSource, toSource ? policy.source_max_usd : 0);
         const admission = await admit(estimate.estimate_usd);
         if (admission.stopped) return admission.stopped;
@@ -350,12 +390,15 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
           if (afterSourcing.stopped) return afterSourcing.stopped;
           if (afterSourcing.reselect) continue;
         }
-        for (const row of scope) attempted.add(row._row_id);
+        for (const row of scope) {
+          attempted.add(row._row_id);
+          contactRetries.delete(row._row_id);
+        }
         const yieldFrom = new Date().toISOString();
         const pipeline = await runPipelineDataflow({
           listDir, where: `_row_id IN (${idsSql(scope)})`,
           factoryAdmission: (stepId, execute) => contacts.has(stepId)
-            ? withFactoryQueue('provider:contacts', execute, policy.contact_gap_ms) : execute(),
+            ? withFactoryQueue(contactQueue, execute, policy.contact_gap_ms, undefined, listDir) : execute(),
         });
         state.considered += 'records_in' in pipeline ? pipeline.records_in : 0;
         const arrivals = scopeArrivals(scope, snapshot.through);
@@ -383,13 +426,22 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         const finding = assessSliceToolFailures(errors, 'records_in' in pipeline ? pipeline.records_in : scope.length, priorCategories);
         priorCategories.clear();
         for (const category of finding.categories) priorCategories.add(category);
+        for (const error of errors) if (error.category === 'lock_wait' && error.wake_at) {
+          contactRetries.set(error.record_id, Date.parse(error.wake_at));
+          attempted.delete(error.record_id);
+        }
         const current = reportSlice(pipeline, yields, finding.deferred, scope, arrivals);
         const refusals = 'refusals' in pipeline ? pipeline.refusals : [];
         for (const { code, count, detail } of refusals) {
           line({ event: 'refusal', slice: state.slices, code, count, detail });
           progress(`refused:${code} ${count}\n  ${detail}\n`);
         }
-        if (refusals.some(({ code }) => isLaneRefusal(code))) return complete('refused',undefined, refusals.filter(({ code }) => isLaneRefusal(code)).map(({ code,detail }) => `${code}: ${detail}`).join(' · '));
+        const individual = 'errors' in pipeline ? pipeline.errors : [];
+        const laneRefusal = individual.find(({ refusal, error }) => refusal && isLaneRefusal(refusal, error));
+        if (laneRefusal) return complete('refused', undefined, `${laneRefusal.refusal}: ${laneRefusal.error}`);
+        if (finding.repeatedQueue && contactQueueWait(finding.repeatedQueue.sample)) {
+          return complete('refused', { code: 'lock_wait', detail: `Two consecutive slices fully deferred. ${finding.repeatedQueue.sample}` });
+        }
         if (finding.stops.length) {
           const db = openListDb({ listDir, readonly: false });
           try { saveToolStops(db, finding.stops, new Date().toISOString(), runId); } finally { db.close(); }
@@ -399,6 +451,13 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
           }
           return complete('tool_error',undefined, finding.stops.map(({ step, sample }) => `${step}: ${sample}`).join(' · '));
         }
+        if (finding.transportWait) {
+          transport.detail = finding.transportWait.sample;
+          const paused = await pauseForProvider(transport.detail);
+          if (paused) return paused;
+          continue;
+        }
+        transport.detail = '';
         const afterSlice = supervision?.checkpoint();
         if (afterSlice) return complete(afterSlice.reason,undefined,afterSlice.detail);
         if (current.alerted) return complete('stall_or_andon');

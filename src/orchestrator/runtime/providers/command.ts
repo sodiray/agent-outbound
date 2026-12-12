@@ -47,7 +47,8 @@ const schemaFromTool = (serverName: string, tool: CommandToolDef): ProviderToolS
 });
 
 export const stderrTail = (stderr: string) => {
-  const trimmed = String(stderr || '').trim();
+  const trimmed = String(stderr || '').split(/\r?\n/).filter((line) =>
+    !/^\(node:\d+\) ExperimentalWarning:|^\(Use .*show where the warning was created\)/.test(line)).join('\n').trim();
   if (!trimmed) return '';
   return trimmed.length > 4000 ? trimmed.slice(-4000) : trimmed;
 };
