@@ -18,6 +18,7 @@ import { runSourcing } from '../orchestrator/sourcing/runner.js';
 import { assertFactoryRunning, statusCommand } from './factory-line.js';
 import { deriveStations } from './factory-history.js';
 import { observeFactoryRun, refreshWalletObservations } from './factory-observations.js';
+import { factoryDiscovery } from './factory-discovery.js';
 import { factoryVerification } from './factory-verification.js';
 import { estimateFactorySlice, factorySliceSpend } from './factory-budget.js';
 
@@ -65,6 +66,9 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
   const reviewIds = steps.filter(({ kind }) => kind === 'review').map(({ id }) => String(id));
   const contacts = new Set(policy.contact_steps);
   const contactParams = [...contacts];
+  const ordinaryDiscovery = !policy.contact_gap_ms && (process.env.AGENCY_MONID_TRANSPORT ?? 'http') === 'http'
+    && !process.env.AGENCY_MONID_RECOVERY_DIR && !process.env.AGENCY_RATE_LIMIT_CONFIG;
+  const discovery = ordinaryDiscovery ? factoryDiscovery(listDir,steps) : null;
   const verifier = factoryVerification(listDir,steps,contacts);
   if ([...contacts].some((id) => !steps.some((step) => step.id === id))) throw new Error('Unknown factory_run contact step.');
   const isolation = assertListAccessForMutation(listDir);
@@ -429,6 +433,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
               verifier.assertCurrent();
               return verifyMoving(execute);
             },policy.contact_gap_ms,undefined,listDir);
+            const routeEnv = discovery?.environment(stepId);
+            if (routeEnv) return withCommandEnvironment({...commandEnv, ...routeEnv}, () => verifyMoving(execute));
             return contacts.has(stepId) ? withFactoryQueue(contactQueue,() => verifyMoving(execute),
               policy.contact_gap_ms,undefined,listDir) : verifyMoving(execute);
           },

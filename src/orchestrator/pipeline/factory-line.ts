@@ -222,7 +222,7 @@ export const baselineFactoryClears = ({ db, listDir, config, now, ids, through =
   const candidates = rows.filter((row) => {
     if (selected && !selected.has(row._row_id)) return false;
     if (!rule) return row.is_clear === 1;
-    const eligible = row.is_clear === 1 || Boolean(explicit) || passed.get(row._row_id, String(rule.id), through)?.passed === 1;
+    const eligible = row.is_clear === 1 || Boolean(explicit) || (passed.get(row._row_id, String(rule.id), through) as { passed: number } | undefined)?.passed === 1;
     return eligible && evaluateFieldCheckGroup({ row, conditions: rule.conditions as unknown[],
       match: String(rule.match ?? 'all'), listDir }).passed;
   });

@@ -24,6 +24,10 @@ const cleanSample = (reason: string) => reason
 
 export const classifyToolFailure = (reason: string, at: string, siteFetch = false): ToolFailure => {
   const sample = cleanSample(reason);
+  if (/Command provider .*? exited with /i.test(reason) && /factory_discovery_backoff:/i.test(reason)) {
+    return { category:'bucket_backoff', retryable:true, wake_at:new Date(Date.parse(at) + 60_000).toISOString(),
+      site_unreachable:false, sample };
+  }
   const match = /(?:retryable )?enrichment error:\s*(\{[^\n]*\})/i.exec(reason);
   const payload: FaultEnvelope | null = (() => {
     if (!match) return null;
@@ -129,7 +133,7 @@ export const assessSliceToolFailures = (errors: SliceToolFailure[], size: number
     || category === 'monid_ack_pending' || isProviderTransportWait(category));
   const transportWait = size > 0 && new Set(providerWaits.map(({ record_id }) => record_id)).size === size
     ? providerWaits[0] : undefined;
-  const operational = errors.filter((error) => error.category !== 'lock_wait' && !error.originDeferred && !providerWaits.includes(error));
+  const operational = errors.filter((error) => error.category !== 'lock_wait' && error.category !== 'bucket_backoff' && !error.originDeferred && !providerWaits.includes(error));
   const categories = new Set(operational.map(({ step, category }) => JSON.stringify([step, category])));
   if (whollyQueued) categories.add(queueKey);
   const deferred = errors.filter((error) => error.wake_at);
