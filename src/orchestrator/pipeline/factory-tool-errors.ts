@@ -53,7 +53,7 @@ export const classifyToolFailure = (reason: string, at: string, siteFetch = fals
     /Monid submit is awaiting an acknowledged run ID|\b(?:monid_ack_pending|monid_lease_expired)\b/i.test(reason);
   const providerTransport = !refusal && !originalPending && (faults.some((item) => isProvider(item) && transport.test(categoryName(item.category)))
     || (!faults.some((item) => item?.service === 'first_party')
-      && /\b(?:monid_timeout|fetch failed|(?:und_err_)?connect_timeout)\b|Command provider [^\n]*? timed out after /i.test(sample)));
+      && /\b(?:monid_timeout|monid request timed out; retry the tool step|fetch failed|(?:und_err_)?connect_timeout)\b|Command provider [^\n]*? timed out after /i.test(sample)));
   const category = providerTransport ? 'provider_transport' : primary || (http ? `http_${http}` : /\b(?:timed out|timeout|etimedout)\b/i.test(reason) ? 'timeout' : 'tool_failure');
   const retryable = payload?.retryable === true && !site_unreachable && !refusal && !providerDenied;
   const connectWait = retryable && /^(?:und_err_)?connect_timeout$/i.test(category);

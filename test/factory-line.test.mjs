@@ -1472,6 +1472,9 @@ test('command exits preserve actionable stderr and do not turn a custody fence i
   assert.equal(failure.originalPending, true);
   const transport = classifyToolFailure('Command provider "lane" tool "FIND_CONTACT" exited with 1. stderr: fetch failed', new Date().toISOString());
   assert.equal(transport.category, 'provider_transport');
+  const verifyTimeout = classifyToolFailure('Command provider "lane" tool "CONTACTOUT_VERIFY" exited with 1. stderr: Monid request timed out; retry the tool step', new Date().toISOString());
+  assert.equal(verifyTimeout.category,'provider_transport');
+  assert.deepEqual(assessSliceToolFailures([{ ...verifyTimeout, step:'verify_bounceban', record_id:'one' }],2,new Set()).stops,[]);
   const ownership = classifyToolFailure('retryable enrichment error: {"service":"exa_search","category":"monid_timeout"}', new Date().toISOString());
   assert.equal(ownership.category, 'provider_transport');
   assert.equal(classifyToolFailure('Command provider "lane" exited with 1. stderr: und_err_connect_timeout', new Date().toISOString()).category, 'provider_transport');
