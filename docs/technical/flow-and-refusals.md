@@ -299,9 +299,13 @@ The stop has reason `tool_error` and records the affected step, distinct
 row counts by category, retryability and one cleaned sample. This makes
 the repeat or concentration visible in status and watch while allowing
 isolated origin outages to cool down without blocking other work.
-Structured retryable first-party 5xx and connection failures in the
-site verification step cool the affected rows even when the same origin
-failure category appears in consecutive slices.
+When a command exits 1 and its stderr reports `retryable enrichment
+error`, the affected row defers with its reported category. Neither
+a repeat on later slices nor a majority of these rows triggers a
+`tool_error` stop. A marked retryable DNS error defers as well. Known
+or uncertain original submissions retain their custody fence. Definitive
+DNS errors and explicit provider or budget refusals keep their usual
+handling when the tool has given no retryable enrichment verdict.
 
 
 When the agency ledger is enabled, the spend board combines native AO
@@ -326,8 +330,12 @@ supervisor under the Mission lane lock. An operator decision and a fresh
 invocation own any later restart.
 
 
-The contacts FIFO grants one batch at a time and preserves the provider
-pacing floor. Its admission wait grows with distinct queued processes,
+The contacts FIFO grants one batch at a time by default. A hash-bound
+discovery command can instead claim a ticket per provider hop. Up to
+two lanes can hold disjoint provider families, and other paid hops use
+the exclusive ticket. The endpoint pacing token is still required
+before submission. An independent sealed verification route has its
+own FIFO. The contact admission wait grows with distinct queued processes,
 from two minutes to at most twelve. Status shows ticket depth and the
 current holder's lane and PID when recorded. A contact queue admission
 timeout occurs before the tool call. It cools the affected rows for ten

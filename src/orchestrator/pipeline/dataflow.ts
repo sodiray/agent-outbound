@@ -1864,8 +1864,9 @@ export const runPipelineDataflow = async ({
             : failedTool.wake_at ?? (factoryAdmission && !failedTool.site_unreachable ? toolErrorWake(now) : null);
           if (!failedTool.site_unreachable) toolFailures.push({ step: step.id, record_id: recordId, ...failedTool, wake_at });
           if (wake_at) {
+            const custody = failedTool.rowTransport && failedTool.originalPending ? 'provider_transport:' : '';
             insertPipelineEvent({ db, event: { event_id: randomUUID(), record_id: recordId, step_id: step.id,
-              kind: step.kind, passed: false, reason: `deferred:tool_error:${failedTool.category}`,
+              kind: step.kind, passed: false, reason: `deferred:tool_error:${custody}${failedTool.category}`,
               wake_at, occurred_at: now } });
           }
         }

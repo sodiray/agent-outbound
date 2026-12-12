@@ -4,7 +4,7 @@ import { refusalCode, type RefusalCode } from './factory-line.js';
 
 type Db = Database.Database;
 export type ToolFailure = {
-  category: string; retryable: boolean; wake_at: string | null; site_unreachable: boolean; sample: string; refusal?: RefusalCode; originalPending?: boolean; connectWait?: boolean; originDeferred?: boolean;
+  category: string; retryable: boolean; wake_at: string | null; site_unreachable: boolean; sample: string; refusal?: RefusalCode; originalPending?: boolean; connectWait?: boolean; originDeferred?: boolean; rowTransport?: boolean;
 };
 export type SliceToolFailure = ToolFailure & { step: string; record_id: string };
 type FaultEnvelope = { retryable?: unknown; category?: unknown; service?: unknown; failures?: { category?: unknown; service?: unknown }[] };
@@ -58,6 +58,18 @@ export const classifyToolFailure = (reason: string, at: string, siteFetch = fals
   const providerTransport = !refusal && !originalPending && (faults.some((item) => isProvider(item) && transport.test(categoryName(item.category)))
     || (!faults.some((item) => item?.service === 'first_party')
       && /\b(?:monid_timeout|monid request timed out; retry the tool step|fetch failed|(?:und_err_)?connect_timeout)\b|Command provider [^\n]*? timed out after /i.test(sample)));
+  const reportedRetry = /Command provider [^\n]*? exited with 1\b[^\n]*?\bstderr:\s*retryable enrichment error\b[:\s-]*(.*)/i.exec(reason);
+  if (reportedRetry) {
+    const detail = reportedRetry[1].trim();
+    const plain = /^(?:category[=:]\s*)?([a-z0-9_-]+)(?=$|[:;])/i.exec(detail)?.[1];
+    const category = primary || (detail.startsWith('{') ? 'provider_transport' : categoryName(plain)) || 'provider_transport';
+    const custody = originalPending || providerTransport || ['monid_timeout', 'provider_transport'].includes(category);
+    return {
+      category, retryable: true, site_unreachable: false, rowTransport: true, sample,
+      ...(custody ? { originalPending: true } : {}),
+      wake_at: custody ? custodyWake(at) : new Date(Date.parse(at) + (interval(category) || 6) * hours).toISOString(),
+    };
+  }
   const category = providerTransport ? 'provider_transport' : primary || (http ? `http_${http}` : /\b(?:timed out|timeout|etimedout)\b/i.test(reason) ? 'timeout' : 'tool_failure');
   const retryable = payload?.retryable === true && !site_unreachable && !refusal && !providerDenied;
   const connectWait = retryable && /^(?:und_err_)?connect_timeout$/i.test(category);
@@ -106,7 +118,7 @@ export const readPendingToolOriginals = (db: Db, asOf: string, stepIds: Set<stri
   const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   const sources = [
     { table: 'errored_events', filter: "(e.error LIKE '%monid_ack_pending%' OR e.error LIKE '%monid_lease_expired%' OR e.error LIKE '%Monid submit is awaiting an acknowledged run ID%')" },
-    { table: 'pipeline_events', filter: "e.reason='deferred:tool_error:provider_transport'" },
+    { table: 'pipeline_events', filter: "(e.reason='deferred:tool_error:provider_transport' OR e.reason GLOB 'deferred:tool_error:provider_transport:*')" },
     { table: 'refusals', filter: "e.code IN ('monid_ack_pending','monid_lease_expired')" },
   ].filter(({ table }) => exists.get(table));
   return sources.flatMap(({ table, filter }) => db.prepare(`SELECT DISTINCT e.record_id,e.step_id FROM ${table} e
@@ -133,7 +145,7 @@ export const assessSliceToolFailures = (errors: SliceToolFailure[], size: number
     || category === 'monid_ack_pending' || isProviderTransportWait(category));
   const transportWait = size > 0 && new Set(providerWaits.map(({ record_id }) => record_id)).size === size
     ? providerWaits[0] : undefined;
-  const operational = errors.filter((error) => error.category !== 'lock_wait' && error.category !== 'bucket_backoff' && !error.originDeferred && !providerWaits.includes(error));
+  const operational = errors.filter((error) => error.category !== 'lock_wait' && error.category !== 'bucket_backoff' && !error.originDeferred && !error.rowTransport && !providerWaits.includes(error));
   const categories = new Set(operational.map(({ step, category }) => JSON.stringify([step, category])));
   if (whollyQueued) categories.add(queueKey);
   const deferred = errors.filter((error) => error.wake_at);

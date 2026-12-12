@@ -1199,6 +1199,7 @@ test('tool cooldowns persist, skip old work and stop only at a repeat or half of
       if (label !== 'ok') {
         if (label === 'broken') process.stderr.write('execution failed in command\\n');
         else if (label === 'transport') process.stderr.write('fetch failed\\n');
+        else if (label === 'nxdomain') process.stderr.write('enrichment error: '+JSON.stringify({retryable:false,category:'nxdomain'}));
         else process.stderr.write('(node:13) ExperimentalWarning: SQLite is an experimental feature and might change at any time\\n'
           +'(Use \`node --trace-warnings ...\` to show where the warning was created)\\n'
           +'retryable enrichment error: '+JSON.stringify({retryable:true,failures:[{service:'first_party',category:label}]}));
@@ -1243,15 +1244,15 @@ test('tool cooldowns persist, skip old work and stop only at a repeat or half of
   assert.equal(cooled.payload.stop,'max_rows',cooled.result.stderr);
   assert.ok(!cooled.events.some((entry) => entry.code === 'tool_error'));
   const again = runCase('repeat', ['crawl_empty_content','ok','ok','ok','crawl_empty_content','crawl_empty_content','crawl_empty_content','crawl_empty_content','ok']);
-  assert.equal(again.payload.stop,'tool_error',again.result.stderr);
-  assert.equal(again.payload.slices,2);
-  const refusal = again.events.find((entry) => entry.code === 'tool_error');
-  assert.deepEqual(refusal.categories,{crawl_empty_content:4});
-  assert.equal(refusal.step,'fetch_verify_site');
-  assert.equal(refusal.retryable,true);
-  assert.doesNotMatch(refusal.detail,/ExperimentalWarning|trace-warnings/);
-  const board = command(again.list,'status',again.list,'--refusals','--json');
-  assert.deepEqual(JSON.parse(board.stdout).refusals.rows[0].categories,{crawl_empty_content:4});
+  assert.equal(again.payload.stop,'max_rows',again.result.stderr);
+  assert.equal(again.payload.slices,3);
+  assert.ok(!again.events.some((entry) => entry.code === 'tool_error'));
+  const slices = again.events.filter(({event}) => event === 'slice');
+  assert.deepEqual(slices.map(({deferred}) => deferred.categories), [{crawl_empty_content:1},{crawl_empty_content:4},{}]);
+  assert.match(slices[1].summary_line,/deferred: 4 \(crawl_empty_content\)/);
+  inspect(again.list,(db) => {
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM pipeline_events WHERE reason='deferred:tool_error:crawl_empty_content'").get().n,5);
+  });
   const permanent = runCase('half nondeferrable', ['nxdomain','broken','ok','ok','ok','ok']);
   assert.equal(permanent.payload.stop,'tool_error',permanent.result.stderr);
   assert.equal(permanent.payload.slices,1);
@@ -1491,6 +1492,46 @@ test('command exits preserve actionable stderr and do not turn a custody fence i
   assert.equal(assessSliceToolFailures([{ ...transport, step: 'find_contact', record_id: 'one' }], 1, new Set()).transportWait?.sample, transport.sample);
 });
 
+
+test('marked retryable enrichment subprocess exits keep their category and never stop the line', async () => {
+  const { executeJsonCommand } = await import('../dist/orchestrator/runtime/providers/command.js');
+  const categories = [
+    'monid_timeout','monid_ack_pending','connect_timeout','und_err_connect_timeout','econnreset',
+    'etimedout','http_500','http_502','http_503','provider_transport','crawl_empty_content','timeout',
+    'http_429','nxdomain','future_category',
+  ];
+  const at = '2026-12-12T01:28:42.400Z';
+  const step = 'fetch_verify_site';
+  const label = 'Command provider "lane" tool "FETCH_VERIFY_SITE"';
+  for (const category of categories) {
+    const messages = [
+      `retryable enrichment error: ${category}`,
+      `retryable enrichment error: ${JSON.stringify({retryable:true,failures:[{service:'exa_contents',category:category.toUpperCase()}]})}`,
+    ];
+    for (const message of messages) {
+      const error = await executeJsonCommand({ command: process.execPath, label,
+        argv: ['-e', 'console.error(process.argv[1]);process.exit(1)', message] }).catch((failure) => failure);
+      assert.match(error.message,/exited with 1.*retryable enrichment error/);
+      const classified = classifyToolFailure(error.message,at,true);
+      assert.equal(classified.category,category);
+      assert.equal(classified.retryable,true);
+      assert.equal(classified.site_unreachable,false);
+      assert.equal(classified.refusal,undefined);
+      assert.ok(classified.wake_at > at);
+      const row = {...classified,step,record_id:'example'};
+      for (const size of [1,2]) {
+        const finding=assessSliceToolFailures([row],size,new Set([JSON.stringify([step,category])]));
+        assert.deepEqual(finding.stops,[]);
+        assert.deepEqual(finding.deferred.categories,{[category]:1});
+        assert.ok(!finding.categories.has(JSON.stringify([step,category])));
+      }
+    }
+  }
+  const hold = classifyToolFailure(`${label} exited with 1. stderr: retryable enrichment error: monid_ack_pending`,at);
+  assert.equal(hold.originalPending,true);
+  assert.equal(classifyToolFailure(`${label} exited with 1. stderr: HTTP 429`,at).refusal,'rate_limited');
+  assert.equal(classifyToolFailure(`${label} exited with 1. stderr: spend_cap`,at).refusal,'spend_cap');
+});
 
 test('a second contact process gets a larger FIFO wait without raising concurrency', async (t) => {
   const list = fixture(t, [], []);
