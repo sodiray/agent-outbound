@@ -333,7 +333,8 @@ new FIFO ticket when they are selected again within the original bounds.
 Two consecutive slices entirely deferred by this mechanism stop the run.
 
 A slice entirely affected by provider transport or acknowledgement delays
-pauses admission and records the pause and resume. Isolated rows defer. A keep-alive owner yields the lane writer lease during that
+pauses admission and records the pause and resume. Isolated rows defer.
+First-party connect timeouts retain their normal origin retry window. A keep-alive owner yields the lane writer lease during that
 pause and re-reads the cohort after reacquiring it. This gives subsequent
 eligible work a paced retry opportunity. A command exit reports the
 child's stderr as a tool error. A command reporting an outstanding paid

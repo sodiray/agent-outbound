@@ -1469,6 +1469,13 @@ test('command exits preserve actionable stderr and do not turn a custody fence i
   const partial = assessSliceToolFailures([{ ...ownership, step: 'manufacturer_ownership_context_v1', record_id: 'one' }], 2, new Set());
   assert.equal(partial.transportWait, undefined);
   assert.deepEqual(partial.stops, []);
+  const firstParty = classifyToolFailure('retryable enrichment error: {"retryable":true,"failures":[{"service":"first_party","category":"connect_timeout"}]}', new Date().toISOString());
+  assert.equal(firstParty.category, 'connect_timeout');
+  assert.equal(firstParty.connectWait, true);
+  const row = { ...firstParty, step:'fetch_verify_site', record_id:'one' };
+  const previous = assessSliceToolFailures([row], 2, new Set());
+  assert.deepEqual(assessSliceToolFailures([row], 2, previous.categories).stops, []);
+  assert.equal(assessSliceToolFailures([row], 1, previous.categories).transportWait?.category, 'connect_timeout');
   assert.equal(assessSliceToolFailures([{ ...transport, step: 'find_contact', record_id: 'one' }], 1, new Set()).transportWait?.sample, transport.sample);
 });
 

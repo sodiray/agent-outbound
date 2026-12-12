@@ -3,7 +3,7 @@ import { refusalCode, type RefusalCode } from './factory-line.js';
 
 type Db = Database.Database;
 export type ToolFailure = {
-  category: string; retryable: boolean; wake_at: string | null; site_unreachable: boolean; sample: string; refusal?: RefusalCode; originalPending?: boolean;
+  category: string; retryable: boolean; wake_at: string | null; site_unreachable: boolean; sample: string; refusal?: RefusalCode; originalPending?: boolean; connectWait?: boolean;
 };
 export type SliceToolFailure = ToolFailure & { step: string; record_id: string };
 type FaultEnvelope = { retryable?: unknown; category?: unknown; service?: unknown; failures?: { category?: unknown; service?: unknown }[] };
@@ -55,7 +55,9 @@ export const classifyToolFailure = (reason: string, at: string, siteFetch = fals
       && /\b(?:monid_timeout|fetch failed|(?:und_err_)?connect_timeout)\b|Command provider [^\n]*? timed out after /i.test(sample)));
   const category = providerTransport ? 'provider_transport' : primary || (http ? `http_${http}` : /\b(?:timed out|timeout|etimedout)\b/i.test(reason) ? 'timeout' : 'tool_failure');
   const retryable = payload?.retryable === true && !site_unreachable && !refusal && !providerDenied;
-  return { category, retryable, site_unreachable, sample, ...(refusal ? { refusal } : {}), ...(originalPending ? { originalPending } : {}),
+  const connectWait = retryable && /^(?:und_err_)?connect_timeout$/i.test(category);
+  return { category, retryable, site_unreachable, sample, ...(refusal ? { refusal } : {}),
+    ...(originalPending ? { originalPending } : {}), ...(connectWait ? { connectWait } : {}),
     wake_at: retryable ? new Date(Date.parse(at) + (interval(category) || 6) * hours).toISOString() : null };
 };
 
@@ -117,7 +119,7 @@ export const assessSliceToolFailures = (errors: SliceToolFailure[], size: number
   const whollyQueued = size > 0 && new Set(queueWaits.map(({ record_id }) => record_id)).size === size
     && errors.every(({ category }) => category === 'lock_wait');
   const queueKey = JSON.stringify(['provider:contacts', 'lock_wait']);
-  const providerWaits = errors.filter(({ category, originalPending }) => originalPending
+  const providerWaits = errors.filter(({ category, originalPending, connectWait }) => originalPending || connectWait
     || category === 'monid_ack_pending' || isProviderTransportWait(category));
   const transportWait = size > 0 && new Set(providerWaits.map(({ record_id }) => record_id)).size === size
     ? providerWaits[0] : undefined;
