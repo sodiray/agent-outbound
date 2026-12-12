@@ -407,3 +407,9 @@ from the original submission time. The table separates leases eligible
 for expiry from archived claims still held for original reconciliation.
 Expiry preserves the original input and reservation. Unattributed
 registry claims are outside the per-lane counts.
+
+## Contact queue and route attribution
+
+A sealed factory discovery adapter binds a provider bucket when it claims a ticket. A second lane can hold a disjoint bucket, and conflicting claims retain FIFO order. An adapter can claim a configured alternative immediately when another lane holds its preferred bucket. If no alternative can enter, the ordinary FIFO path retains control. Legacy serial holders remain exclusive while older releases are in service. Provider rates and response budgets apply independently of the ticket.
+
+The contacts board shows grants and waiters per bucket. The hourly mailbox board counts distinct current mailbox values on fresh contact completions and reports each existing `contact_source` route. Evidence suffixes do not split a route, and a missing source is unattributed. The same mailbox can appear under multiple routes if separate records attribute it differently; the agency total is deduplicated independently.

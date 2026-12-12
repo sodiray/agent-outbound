@@ -17,7 +17,7 @@ const queuePath = () => join(getGlobalRoot(), 'factory-queue.sqlite');
 type Ticket = { id: number; pid: number; lane?: string; granted_ms?: number; bucket?: string };
 const holdersOf = (rows: Ticket[]) => rows.filter((row, i) => row.granted_ms || (i === 0 && !row.lane));
 export const readContactQueue = (queue = contactQueue) => {
-  const empty = { depth: 0, waiting: 0, holder: null, holders: [] };
+  const empty = { depth: 0, waiting: 0, holder: null, holders: [], buckets: [] };
   const db = (() => {
     try { return new Database(queuePath(), { readonly: true, fileMustExist: true, timeout: 50 }); }
     catch { return null; }
@@ -26,24 +26,34 @@ export const readContactQueue = (queue = contactQueue) => {
   try {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='tickets'").get()) return empty;
     const hasOwners = db.prepare("SELECT 1 FROM sqlite_master WHERE name='ticket_owners'").get();
+    const hasBuckets = db.prepare("SELECT 1 FROM sqlite_master WHERE name='ticket_buckets'").get();
     const tickets = (db.prepare(hasOwners
-      ? 'SELECT t.id,t.pid,o.lane,o.granted_ms FROM tickets t LEFT JOIN ticket_owners o ON t.id=o.ticket_id WHERE t.queue=? ORDER BY t.id'
+      ? `SELECT t.id,t.pid,o.lane,o.granted_ms${hasBuckets ? ',b.bucket' : ''} FROM tickets t
+         LEFT JOIN ticket_owners o ON t.id=o.ticket_id
+         ${hasBuckets ? 'LEFT JOIN ticket_buckets b ON t.id=b.ticket_id' : ''} WHERE t.queue=? ORDER BY t.id`
       : 'SELECT id,pid FROM tickets WHERE queue=? ORDER BY id').all(queue) as Ticket[]).filter(({ pid }) => alive(pid));
-    const holders = holdersOf(tickets).map((row) => ({
+    const granted = holdersOf(tickets);
+    const holders = granted.map((row) => ({
       lane: row.lane || null, pid: row.pid, since: row.granted_ms ? new Date(row.granted_ms).toISOString() : null,
+      bucket: row.bucket ?? null,
     }));
-    return { depth: tickets.length, waiting: tickets.length - holders.length, holder: holders[0] || null, holders };
+    const bucketFor = (row: Ticket) => row.bucket ?? (queue === contactQueue ? 'legacy-serial' : 'verification');
+    const buckets = [...new Set(tickets.map(bucketFor))].sort().map((bucket) => ({
+      bucket, holders: granted.filter((row) => bucketFor(row) === bucket).length,
+      waiting: tickets.filter((row) => !granted.includes(row) && bucketFor(row) === bucket).length,
+    }));
+    return { depth: tickets.length, waiting: tickets.length - holders.length, holder: holders[0] || null, holders, buckets };
   } catch (error) {
     if (!/^SQLITE_(?:BUSY|LOCKED)/.test(String((error as { code?: string }).code))) throw error;
-    return { depth: null, waiting: null, holder: null, holders: [] };
+    return { ...empty, depth: null, waiting: null };
   } finally { db.close(); }
 };
 
-export const withFactoryQueue = async <T>(key: string, task: () => Promise<T>, minGapMs = 0, timeoutMs = 120_000, lane = '', scope?: { bucket?: string; deadline: number }): Promise<T> => {
+export const withFactoryQueue = async <T>(key: string, task: () => Promise<T>, minGapMs = 0, timeoutMs = 120_000, lane = '', scope?: { bucket: string; deadline: number; alternateFor?: string }): Promise<T> => {
   ensureGlobalDirs();
   const db = new Database(queuePath(), { timeout: 5_000 });
   try {
-    if (scope && (key !== contactQueue || !lane)) throw new Error('Route-scoped admission requires a contact lane.');
+    if (scope && (key !== contactQueue || !lane || !scope.bucket)) throw new Error('Route-scoped admission requires a contact lane and bucket.');
     db.exec(`
       CREATE TABLE IF NOT EXISTS tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, pid INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS tickets_queue ON tickets(queue,id);
@@ -72,6 +82,8 @@ export const withFactoryQueue = async <T>(key: string, task: () => Promise<T>, m
       const compatible = (entry: Ticket) => entry.bucket && holders.length === 1
         && holders[0].bucket && holders[0].bucket !== entry.bucket && holders[0].lane !== entry.lane;
       if (!mine) return false;
+      if (scope?.alternateFor && !holders.some((holder) =>
+        holder.bucket === scope.alternateFor && holder.lane !== mine.lane)) return false;
       const earlier = live.slice(0, live.indexOf(mine)).filter((entry) => !holders.includes(entry));
       const canEnter = scope?.bucket && holders.length
         ? Boolean(compatible(mine) && earlier.every((entry) => entry.bucket && !compatible(entry)))
@@ -95,6 +107,9 @@ export const withFactoryQueue = async <T>(key: string, task: () => Promise<T>, m
       const until = () => Math.min(started + timeoutMs * waiters.lanes, scope?.deadline ?? Infinity);
       while (Date.now() < until()) {
         if (acquire.immediate()) return await task();
+        if (scope?.alternateFor) {
+          throw Object.assign(new Error('Optional route bucket is unavailable.'), { code: 'factory_bucket_unavailable' });
+        }
         await sleep(Math.min(100, Math.max(0, until() - Date.now())));
       }
       throw new Error(`lock_wait: timed out waiting for factory queue "${key}".`);

@@ -229,7 +229,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         ...(backlog.length ? [{ station: 'Backlog', waiting_or_status: `${backlog.reduce((sum, row) => sum + row.waiting, 0)} waiting outside live slice`,
           oldest_min: Math.max(...backlog.map((row) => row.oldest_age_min ?? 0)) }] : []),
         ...(supervisor ? [{ station: 'Supervisor', waiting_or_status: supervisorLine(supervisor) }] : []),
-        { station: 'Contacts FIFO', waiting_or_status: `depth ${contacts.depth} · waiting ${contacts.waiting} · holders ${contacts.holders.map((holder) => `${holder.lane ?? 'unknown lane'} (PID ${holder.pid})`).join(', ') || 'none'}` },
+        { station: 'Contacts FIFO', waiting_or_status: `depth ${contacts.depth} · waiting ${contacts.waiting} · holders ${contacts.holders.map((holder) => `${holder.lane ?? 'unknown lane'} (PID ${holder.pid})`).join(', ') || 'none'}${contacts.buckets.length ? ' · ' + contacts.buckets.map(({bucket, holders, waiting}) => `${bucket} ${holders} held/${waiting} waiting`).join(' · ') : ''}` },
         ...(process.env.AO_FACTORY_VERIFICATION_BINDING ? [{ station:'Verification FIFO',
           waiting_or_status: `depth ${verification.depth} · waiting ${verification.waiting} · holder ${verification.holder?.lane ?? verification.holder?.pid ?? 'none'}` }] : []),
         { station: 'Canary' , waiting_or_status: 'confidence' in canary

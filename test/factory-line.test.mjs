@@ -1759,14 +1759,14 @@ test('full status uses one shared hourly mailbox count, deduped across sibling l
     mkdirSync(list);
     writeFileSync(join(list,'outbound.yaml'),JSON.stringify({list:{name},pipeline:[]}));
     const db=openListDb({listDir:list,readonly:false});
-    ensureRecordColumns({db,columns:['lead_email']});
+    ensureRecordColumns({db,columns:['lead_email','contact_source']});
     for (const [id,mail,at,reason] of [
       ['dup','Shared@fixture.example','2026-12-12T00:30:00Z',''],
       ['unique',`${name}@fixture.example`,'2026-12-12T00:35:00Z',''],
       ['old','old@fixture.example','2026-12-11T23:59:59Z',''],
       ['cached','memo@fixture.example','2026-12-12T00:35:00Z','memoization_hit'],
     ]) {
-      upsertRecord({db,row:{_row_id:id,business_name:id,lead_email:mail}});
+      upsertRecord({db,row:{_row_id:id,business_name:id,lead_email:mail,contact_source:id==='dup' ? 'hunter_domain_search' : 'quickenrich_email_finder+site_people'}});
       db.prepare(`INSERT INTO pipeline_events(event_id,record_id,step_id,kind,passed,reason,occurred_at)
         VALUES (?,?,'find_contact','enrich',1,?,?)`).run(id,id,reason,at);
     }
@@ -1781,6 +1781,7 @@ test('full status uses one shared hourly mailbox count, deduped across sibling l
     assert.equal(rows.length,1);
     assert.equal(rows[0].mailboxes_per_hour,3);
     assert.equal(rows[0].lanes,2);
+    assert.deepEqual(rows[0].mailboxes_per_hour_by_route,{hunter_domain_search:1,quickenrich_email_finder:2});
   }
 });
 

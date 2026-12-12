@@ -16,6 +16,7 @@ export const factoryMailboxRate = (listDir: string, now: number) => {
     .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.')).map((entry) => join(root,entry.name))
     .filter((path) => existsSync(getDbPath(path)));
   const mailboxes = new Set<string>();
+  const byRoute = new Map<string, Set<string>>();
   const coverage = { covered:0, unavailable:0 };
   for (const path of paths) {
     try {
@@ -23,13 +24,20 @@ export const factoryMailboxRate = (listDir: string, now: number) => {
       try {
         if (!db.prepare("SELECT 1 FROM pragma_table_info('records') WHERE name=?").get(field)
           || !db.prepare("SELECT 1 FROM sqlite_master WHERE name='pipeline_events' AND type='table'").get()) continue;
+        const source = db.prepare("SELECT 1 FROM pragma_table_info('records') WHERE name='contact_source'").get();
         const rows = db.prepare(`
-          SELECT DISTINCT lower(trim(r.${quoteIdentifier(field)})) AS mailbox
+          SELECT DISTINCT lower(trim(r.${quoteIdentifier(field)})) AS mailbox, ${source ? 'r.contact_source' : 'NULL'} AS source
           FROM pipeline_events e JOIN records r ON r._row_id=e.record_id
           WHERE e.step_id=? AND e.passed=1 AND COALESCE(e.reason,'')='' AND e.occurred_at>? AND e.occurred_at<=?
             AND r.${quoteIdentifier(field)} LIKE '%_@_%._%'
-        `).iterate(step,since,asOf) as Iterable<{mailbox:string}>;
-        for (const {mailbox} of rows) mailboxes.add(mailbox);
+        `).iterate(step,since,asOf) as Iterable<{mailbox:string; source:string|null}>;
+        for (const {mailbox, source} of rows) {
+          mailboxes.add(mailbox);
+          const route = source?.split('+')[0]?.trim() || 'unattributed';
+          const routeMailboxes = byRoute.get(route) ?? new Set<string>();
+          routeMailboxes.add(mailbox);
+          byRoute.set(route,routeMailboxes);
+        }
         coverage.covered += 1;
       } finally { db.close(); }
     } catch (error) {
@@ -38,5 +46,9 @@ export const factoryMailboxRate = (listDir: string, now: number) => {
     }
   }
   return [{ mailboxes_per_hour:mailboxes.size, since, lanes:coverage.covered,
-    unavailable_lanes:coverage.unavailable, basis:'Distinct current mailbox values on fresh contact completions' }];
+    unavailable_lanes:coverage.unavailable,
+    routes: [...byRoute].sort(([a],[b]) => a.localeCompare(b))
+      .map(([route,values]) => `${route}: ${values.size}`).join(' · '),
+    mailboxes_per_hour_by_route: Object.fromEntries([...byRoute].map(([route,values]) => [route,values.size])),
+    basis:'Distinct current mailbox and contact source on fresh contact completions' }];
 };
