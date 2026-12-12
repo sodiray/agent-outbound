@@ -380,3 +380,21 @@ When the deployment supplies mailbox evidence mapping,
 The board counts unique current mailbox values for distinct native
 non-memo contact completions across sibling lane databases. It shows
 coverage and keeps verification and ready counts separate.
+
+## Supervisor release boundary
+
+A staged lane release binds a candidate, runner, installer and the exact
+old and proposed wrapper digests. The supervisor installs only after the
+current slice settles, during a wallet or provider wait, between target
+runs, or before a normal exit. A staged maximum chain age makes healthy
+runs yield at the next slice boundary. It never interrupts an executing
+tool. Readback failure restores the old wrapper and retains the old
+runner. An unverifiable wrapper stops admission.
+
+The live supervisor keeps its PID, lease protocol and aggregate progress.
+It loads the installed runner in the same process and carries the same
+cohort predicate and remaining tranche row and spend limits into the next
+run. An existing judgment stop still requires a decision. The process
+starts with its installed supervisor kernel, so changes to that kernel
+take effect on the next start. A supervisor started before this protocol
+needs one quiet-boundary bootstrap swap.

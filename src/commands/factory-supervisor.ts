@@ -7,6 +7,7 @@ import { openListDb } from '../orchestrator/runtime/db.js';
 import { withFactoryQueue } from '../orchestrator/runtime/factory-queue.js';
 import { getDbPath, resolveListDir } from '../orchestrator/runtime/paths.js';
 import { existsSync } from 'node:fs';
+import { applyFactoryRelease, pendingFactoryRelease } from './factory-release.js';
 import { factoryRunCommand } from './factory-run.js';
 import { writeSupervisor, type SupervisorState } from './factory-supervisor-state.js';
 
@@ -40,6 +41,8 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
   try {
     return await withFactoryQueue(`supervisor:${listDir}`, async () => {
       const state: SupervisorState = { pid:process.pid, started_at:timestamp(), phase:'running', slices:0, runs:0, ready:0, total };
+      const worker = { run:factoryRunCommand };
+      const tranche = { started:Date.now(), ready:0, considered:0, charged:0 };
       const lease: { current: Awaited<ReturnType<typeof supervisorLaneLease>> } = { current:null };
       const update = (patch: Partial<SupervisorState>) => {
         Object.assign(state, patch);
@@ -85,6 +88,33 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
           await wait(walletInterval);
         }
       };
+      const install = async (resumes: boolean) => {
+        const pending = pendingFactoryRelease(listDir);
+        if (!pending || stopSignal.signal.aborted) return false;
+        await acquire();
+        if (!lease.current?.valid() || stopSignal.signal.aborted) return false;
+        update({phase:'installing_release',waiting_since:undefined});
+        const result = await applyFactoryRelease(listDir,pending,lease.current.owner);
+        if (result.runner) {
+          Object.assign(process.env,result.environment);
+          worker.run = result.runner;
+        }
+        const message = result.receipt
+          ? `installed ${result.receipt.release} at ${result.receipt.at}${resumes ? ', resumed' : ''}`
+          : `release ${pending.manifest.release} failed: ${result.detail}; previous release retained`;
+        update({phase:'running',release_note:message});
+        args.progress(message+'\n');
+        tranche.started=Date.now();
+        return true;
+      };
+      const runCheckpoint = () => {
+        const judgement = checkpoint();
+        if (judgement) return judgement;
+        const pending = pendingFactoryRelease(listDir);
+        return pending && (state.phase === 'waiting_wallet' || state.phase === 'waiting_provider'
+          || Date.now()-Math.max(tranche.started,Date.parse(pending.queued_at))>=pending.max_chain_ms)
+          ? {reason:'release_boundary',detail:`Staged release ${pending.manifest.release} at a settled boundary.`} : null;
+      };
       update({});
       try {
         for (;;) {
@@ -95,10 +125,11 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
           const beforeRun = checkpoint();
           if (beforeRun) return finish(beforeRun.reason,beforeRun.detail,beforeRun.reason==='interrupted' ? 130 : 1);
           update({runs:state.runs+1});
-          const result = await factoryRunCommand({
-            ...args, list:listDir, budget:runCap, until:Math.min(args.until,total-state.ready),
+          const result = await worker.run({
+            ...args, list:listDir, budget:Math.max(0,runCap-tranche.charged), maxRows:args.maxRows-tranche.considered,
+            until:Math.min(args.until-tranche.ready,total-state.ready),
             supervision:{
-              checkpoint, walletInterval, acquire, release,
+              checkpoint:runCheckpoint, walletInterval, acquire, release,
               slice:(ready) => update({slices:state.slices+1,ready:state.ready+ready}),
               waitForWallet:async (detail) => {
                 update({phase:'waiting_wallet',waiting_since:state.waiting_since ?? timestamp(),detail});
@@ -118,11 +149,29 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
             },
           });
           if (result.stop === 'target') {
+            await install(state.ready < total);
+            Object.assign(tranche,{started:Date.now(),ready:0,considered:0,charged:0});
             await release();
             update({});
             if (state.ready < total) await wait(100);
             continue;
           }
+          if (result.stop === 'release_boundary') {
+            const progress = 'considered' in result ? result : null;
+            tranche.considered += progress?.considered ?? 0;
+            tranche.ready += progress?.ready ?? 0;
+            tranche.charged += (progress?.spent ?? 0) + (progress?.reserved ?? 0);
+            const resumes = state.ready < total && tranche.considered < args.maxRows && tranche.ready < args.until;
+            await install(resumes);
+            if (resumes) continue;
+            if (state.ready >= total) return finish('until_total',undefined,0);
+            if (tranche.considered >= args.maxRows) return finish('max_rows');
+            Object.assign(tranche,{started:Date.now(),ready:0,considered:0,charged:0});
+            await release();
+            update({});
+            continue;
+          }
+          if (!['interrupted','lock_lost','config_drift'].includes(result.stop)) await install(false);
           if (result.stop === 'no_candidates') return finish('cohort_exhausted',undefined,0);
           return finish(result.refusal_code ?? result.stop,result.detail,result.stop === 'interrupted' ? 130 : 1);
         }

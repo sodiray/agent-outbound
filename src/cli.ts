@@ -406,6 +406,7 @@ const printHelp = () => {
   process.stdout.write(`  run <list> --until N ready --budget USD [--max-rows N] [--where SQL]\n`);
   process.stdout.write(`  run <list> --keep-alive --until N ready --until-total N --run-cap-usd USD [--wallet-interval SECONDS] [--max-rows N] [--where SQL]\n`);
   process.stdout.write(`  withdraw <list> --since-batch SEQ [--from-step ID] [--dry-run|--yes]\n`);
+  process.stdout.write(`  release stage SHA --lanes LANE[,LANE] --stage-dir DIR [--max-chain-minutes 10]\n`);
   process.stdout.write(`  status <list> [--all] [--stages|--refusals|--spend|--wallets|--canary|--stalls|--yield|--supervisor|--full] [--stage ID] [--since 1h] [--as-of ISO] [--md|--json]\n`);
   process.stdout.write(`  canary list|show|review|resume|void <list> [SEQ] [--include-void] [--from-seq N --through-seq M] [--verdict pass|fail] [--note TEXT] [--decision TEXT] [--reviewer NAME]\n  canary show <list> SEQ [--json]\n`);
   process.stdout.write(`  canary baseline <list> [--legacy-ids FILE --through ISO]\n`);
@@ -2116,6 +2117,18 @@ const run = async () => {
     out()(await generateCommand({
       list, where, step, dryRun, sample, force,
     }));
+    return;
+  }
+
+  if (command === 'release') {
+    if (argv.shift() !== 'stage') throw new Error('Use release stage SHA --lanes LANE[,LANE] --stage-dir DIR.');
+    const sha = String(argv.shift() || '');
+    const lanes = consumeFlag(argv,'--lanes','').split(',').filter(Boolean);
+    const stageDir = consumeFlag(argv,'--stage-dir',process.env.AO_FACTORY_RELEASE_STAGE_DIR ?? '');
+    const minutes = Number(consumeFlag(argv,'--max-chain-minutes','10'));
+    if (argv.length) throw new Error(`Unexpected release arguments: ${argv.join(' ')}`);
+    const { stageFactoryRelease } = await import('./commands/factory-release.js');
+    out()({staged:stageFactoryRelease(sha,lanes,stageDir,minutes)});
     return;
   }
 

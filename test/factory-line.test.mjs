@@ -1783,3 +1783,113 @@ test('full status uses one shared hourly mailbox count, deduped across sibling l
     assert.equal(rows[0].lanes,2);
   }
 });
+
+test('supervisor applies a staged release only after settlement and retains scope on install or rollback', async (t) => {
+  for (const fail of [false,true]) {
+    const list = fixture(t,[{
+      id:'lookup',kind:'enrich',action:'tool_call',inputs:['_row_id'],args_map:{id:'_row_id'},
+      tool:{server:'fixture',tools:['LOOKUP'],effect:{class:'data_lookup'}},output_map:{found:'found'},
+      outputs:{found:{type:'string',description:'Result'}},
+    }],[...sample(3,'in'),...sample(1,'outside')]);
+    const configPath=join(list,'outbound.yaml');
+    const config=JSON.parse(readFileSync(configPath,'utf8'));
+    config.factory_run={slice_rows:1,source_max_usd:0,default_row_estimate_usd:0.01,wallets:['local'],daily_share_usd:10,contact_steps:['lookup']};
+    writeFileSync(configPath,JSON.stringify(config));
+    writeFileSync(join(list,'.outbound/wallet-balances.json'),JSON.stringify([
+      {wallet:'local',balance_usd:1,observed_at:new Date().toISOString()},
+    ]));
+    const logfile=join(list,'trace');
+    const firstMarker=join(list,'first');
+    writeFileSync(join(list,'tool.cjs'),`
+      const {appendFileSync, existsSync, writeFileSync} = require('fs');
+      const {setTimeout:sleep}=require('timers/promises');
+      (async()=>{
+        const id=process.argv[2];
+        if(id==='in-001'){
+          writeFileSync(${JSON.stringify(firstMarker)},'started');
+          while(!existsSync(${JSON.stringify(join(list,'continue'))})) await sleep(20);
+        }
+        appendFileSync(${JSON.stringify(logfile)},'settled '+id+'\\n');
+        console.log(JSON.stringify({found:'yes'}));
+      })();
+    `);
+    writeFileSync(join(list,'mcp.json'),JSON.stringify({mcpServers:{fixture:{
+      type:'command',command:process.execPath,args:[join(list,'tool.cjs')],cwd:list,
+      tools:[{slug:'LOOKUP',input_schema:{type:'object',properties:{id:{type:'string'}}},invoke:{argv:['{{id}}'],result:'stdout_json'}}],
+    }}}));
+    const stage=join(list,'stage');
+    const dist=join(stage,'.releases','a012345','dist');
+    mkdirSync(join(dist,'commands'),{recursive:true});
+    mkdirSync(join(list,'bin'));
+    const wrapper=join(list,'bin','ao');
+    const candidate=join(dist,'cli.js');
+    const runner=join(dist,'commands','factory-run.js');
+    const installer=join(stage,'install');
+    const digest=(bytes)=>createHash('sha256').update(bytes).digest('hex');
+    const before='before\n';
+    const after='after\n';
+    writeFileSync(wrapper,before);
+    writeFileSync(candidate,'');
+    writeFileSync(runner,`
+      import { appendFileSync } from 'node:fs';
+      import { factoryRunCommand as original } from ${JSON.stringify(new URL('../dist/commands/factory-run.js',import.meta.url).href)};
+      export const factoryRunCommand = (options) => {
+        appendFileSync(${JSON.stringify(logfile)},'new runner '+JSON.stringify([options.where,options.maxRows])+'\\n');
+        return original(options);
+      };
+    `);
+    writeFileSync(installer,`#!${process.execPath}
+      const {appendFileSync,readFileSync,writeFileSync}=require('node:fs');
+      const [lane,release,mode]=process.argv.slice(2);
+      const state=JSON.parse(readFileSync(lane+'/.outbound/factory-supervisor.json'));
+      if(state.phase!=='installing_release' || Number(process.env.AO_FACTORY_RELEASE_PID)!==state.pid) process.exit(5);
+      const path=lane+'/bin/ao';
+      if(mode==='rollback'){
+        writeFileSync(path,${JSON.stringify(before)});
+        appendFileSync(${JSON.stringify(logfile)},'rolled back\\n');
+        process.exit(0);
+      }
+      if(!readFileSync(${JSON.stringify(logfile)},'utf8').includes('settled in-001')) process.exit(6);
+      writeFileSync(path,${JSON.stringify(after)});
+      appendFileSync(${JSON.stringify(logfile)},'install after settlement\\n');
+      if(${fail}) console.log('invalid readback');
+      else console.log(JSON.stringify({release,wrapper_after:${JSON.stringify(digest(after))},at:new Date().toISOString()}));
+    `,{mode:0o700});
+    const digestFile=(file)=>digest(readFileSync(file));
+    writeFileSync(join(stage,`${list.split('/').at(-1)}.supervisor-release.json`),JSON.stringify({
+      protocol:1,release:'a012345',lane:list,before:digest(before),after:digest(after),candidate,installer,
+      installer_sha256:digestFile(installer),runner_sha256:digestFile(runner),
+      files:{'cli.js':digestFile(candidate),'commands/factory-run.js':digestFile(runner)},
+    }));
+    const scope="_row_id LIKE 'in-%'";
+    const child=spawn(process.execPath,[cli,'run',list,'--until','3','ready','--until-total','3','--run-cap-usd','1',
+      '--max-rows','3','--where',scope,'--keep-alive','--wallet-interval','0.05'],
+      {env:{...process.env,AO_GLOBAL_ROOT:join(list,'global')}});
+    const output={stdout:'',stderr:''};
+    child.stdout.setEncoding('utf8').on('data',(chunk)=>{output.stdout+=chunk;});
+    child.stderr.setEncoding('utf8').on('data',(chunk)=>{output.stderr+=chunk;});
+    const exit=new Promise((resolve,reject)=>{child.once('close',resolve);child.once('error',reject);});
+    t.after(()=>{if(child.exitCode===null) child.kill();});
+    for (const unused of Array(100)) {
+      try { readFileSync(firstMarker); break; } catch { await sleep(20); }
+    }
+    assert.ok(readdirSync(list).includes('first'),output.stdout+output.stderr);
+    assert.equal(readFileSync(firstMarker,'utf8'),'started');
+    const staged=command(list,'release','stage','a012345','--lanes',list,'--stage-dir',stage,'--max-chain-minutes','0.0001');
+    assert.equal(staged.status,0,staged.stdout+staged.stderr);
+    assert.equal(readFileSync(wrapper,'utf8'),before);
+    writeFileSync(join(list,'continue'),'yes');
+    assert.equal(await exit,0,output.stdout+output.stderr);
+    assert.equal(JSON.parse(output.stdout).result.stop,'until_total');
+    const trace=readFileSync(logfile,'utf8').trim().split('\n');
+    assert.deepEqual(trace,[
+      'settled in-001','install after settlement',fail ? 'rolled back' : 'new runner '+JSON.stringify([scope,2]),
+      'settled in-002','settled in-003',
+    ]);
+    const dir=join(list,'global','factory-release');
+    const receipt=JSON.parse(readFileSync(join(dir,readdirSync(dir).find((name)=>name.endsWith('.outcome.json'))),'utf8'));
+    assert.equal(receipt.status,fail?'failed':'installed');
+    assert.equal(readFileSync(wrapper,'utf8'),fail?before:after);
+    assert.match(output.stderr,fail?/release a012345 failed.*previous release retained/:/installed a012345 at .*resumed/);
+  }
+});
