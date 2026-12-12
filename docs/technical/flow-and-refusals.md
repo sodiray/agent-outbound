@@ -425,3 +425,9 @@ While a row is recovering, its native provider command reads the exact registry 
 A lane adapter may give direct provider keys named slots alongside the existing contact provider. A request claims the least-loaded eligible key with budget headroom and queues its immutable alias in FIFO order. Endpoint pace belongs to that key, with independent key and account aggregate rates. A provider throttle halves just the throttled key's endpoint pace. The normal contact gate continues to consume the normalized result.
 
 The adapter reserves the configured vendor credit estimate in the existing ledger before sending, under key, account, lane, run and agency limits. An exact existing claim takes precedence over alternate transports and keys. A lost direct response retains its original reservation and prevents a replacement. Receipts carry transport and key alias. The full board shows per-key grants, waiters and attributed mailboxes in the last hour.
+
+### Sealed discovery admission and zero results
+
+A sealed lane adapter can sort rows at its contact admission station using a deterministic score from fields already present on the row. More advanced work keeps its station precedence, and cohort and review filters apply before scoring. Ties preserve the existing row order. The selected order carries through to native batch admission.
+
+A provider's explicit zero-address result can defer a row as `no_known_mailboxes`. The receipt stores a hash of the row's site evidence. The factory skips that hold while the evidence remains current. A changed website or fetched evidence reopens the ordinary contact path. An unknown or malformed provider response uses the provider-error and original-custody path. A lane adapter can use an already published address under its existing first-party and custody rules, with ordinary verification still required.

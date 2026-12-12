@@ -14,10 +14,11 @@ const schema = z.object({
     step: z.string(), server: z.string(), tool: z.string(), first_arg: z.string(), program: z.string(),
   })).min(1),
   transport_recovery: z.array(z.string()).optional(),
+  admission_priority: z.object({step:z.string(),module:z.string(),profile:z.string()}).optional(),
   files: z.record(z.string().regex(/^[a-f0-9]{64}$/)),
 });
 
-export const factoryDiscovery = (listDir: string, steps: Record<string, unknown>[]) => {
+export const factoryDiscovery = async (listDir: string, steps: Record<string, unknown>[]) => {
   const file = process.env.AO_FACTORY_DISCOVERY_BINDING;
   if (!file) return null;
   const contract = schema.parse(JSON.parse(readFileSync(file, 'utf8')));
@@ -51,7 +52,19 @@ export const factoryDiscovery = (listDir: string, steps: Record<string, unknown>
   if ([...transportSteps].some((step) => !contract.steps.some((route) => route.step === step))) {
     throw new Error('Transport recovery must name a sealed discovery route.');
   }
+  const priority = contract.admission_priority ? await (async () => {
+    const {step,module,profile} = contract.admission_priority!;
+    if (!contract.steps.some((route)=>route.step===step) || !isAbsolute(module) || !contract.files[module]) {
+      throw new Error('Contact admission priority requires a sealed discovery step and module.');
+    }
+    const exports = await import(pathToFileURL(module).href) as
+      {scoreContactSignals?: (row:Record<string,unknown>,profile:string)=>number|null};
+    if (typeof exports.scoreContactSignals !== 'function') throw new Error('Missing sealed contact admission scorer.');
+    const score = exports.scoreContactSignals;
+    return {step,score:(row:Record<string,unknown>)=>score(row,profile)};
+  })() : null;
   return {
+    priority,
     transportSteps,
     environment(step: string) {
       const route = contract.steps.find((item) => item.step === step);

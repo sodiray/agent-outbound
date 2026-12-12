@@ -1,4 +1,4 @@
-import { assessSliceToolFailures, contactRetryMs, readPendingToolOriginals, readRetryWindows, readTransportCooldowns, saveToolStops } from '../orchestrator/pipeline/factory-tool-errors.js';
+import { assessSliceToolFailures, contactRetryMs, readPendingToolOriginals, readNoMailboxHolds, readRetryWindows, readTransportCooldowns, saveToolStops } from '../orchestrator/pipeline/factory-tool-errors.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -68,7 +68,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
   const contactParams = [...contacts];
   const ordinaryDiscovery = !policy.contact_gap_ms && (process.env.AGENCY_MONID_TRANSPORT ?? 'http') === 'http'
     && !process.env.AGENCY_MONID_RECOVERY_DIR && !process.env.AGENCY_RATE_LIMIT_CONFIG;
-  const discovery = ordinaryDiscovery ? factoryDiscovery(listDir,steps) : null;
+  const discovery = ordinaryDiscovery ? await factoryDiscovery(listDir,steps) : null;
+  const priority = discovery?.priority;
   const transportSteps = discovery?.transportSteps ?? new Set<string>();
   const verifier = factoryVerification(listDir,steps,contacts);
   if ([...contacts].some((id) => !steps.some((step) => step.id === id))) throw new Error('Unknown factory_run contact step.');
@@ -118,10 +119,12 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
     `).all(...contactParams) as (Id & Record<string, unknown>)[];
     const asOf = new Date().toISOString();
     const transportRows = readTransportCooldowns(db,asOf);
+    const mailboxHolds = readNoMailboxHolds(db,asOf);
     const recoverable = new Set(transportRows.filter(({ step_id, wake_at }) => transportSteps.has(step_id) && wake_at <= asOf)
       .map(({ record_id, step_id }) => JSON.stringify([record_id,step_id])));
     const cooling = new Set([...readRetryWindows(db, asOf, stepIds), ...readPendingToolOriginals(db, asOf, stepIds)]
       .filter(({ record_id, step_id }) => !recoverable.has(JSON.stringify([record_id,step_id])))
+      .concat(mailboxHolds)
       .map(({ record_id }) => record_id));
     const candidates = filterRecordsForCanary(rows.filter((row) => (!cohort || cohort.has(row._row_id)) && !attempted.has(row._row_id) && !cooling.has(row._row_id)), isolation)
       .filter(({ _row_id }) => !hasUnapprovedPipelineReview({ db, recordId: _row_id, reviewIds }));
@@ -141,8 +144,17 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
       `).iterate() as Iterable<{ record_id: string; stage: string }>;
       for (const station of observed) admitStation(station);
     }
+    const contactRank = priority ? stationOrder.get(priority.step) : undefined;
+    const scores = new Map(candidates.map((row) => {
+      const progress = rank.get(row._row_id) ?? -1;
+      const score = contactRank !== undefined && progress >= contactRank-1 && progress <= contactRank
+        ? priority?.score(row) : null;
+      return [row._row_id, { phase:Number.isFinite(score) ? contactRank! : progress, score:score ?? 0 }];
+    }));
+    const order = (id: string) => scores.get(id)!;
     return candidates.sort((a, b) => Number(queued.has(a._row_id)) - Number(queued.has(b._row_id))
-      || (rank.get(b._row_id) ?? -1) - (rank.get(a._row_id) ?? -1)).slice(0, count);
+      || order(b._row_id).phase - order(a._row_id).phase
+      || order(b._row_id).score - order(a._row_id).score).slice(0, count);
   });
   const scopeArrivals = (scope: Id[], through: number) => read((db) => {
     if (!hasFactoryTable(db, 'stage_transitions')) return [];
@@ -456,6 +468,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         const pipeline = await runPipelineDataflow({
           listDir, where: `_row_id IN (${idsSql(scope)})`,
           factoryTransport: {steps:transportSteps, rows:transportRecovery},
+          factoryRowOrder:priority ? [...scopeIds] : undefined,
           factoryAdmission: (stepId, execute) => {
             if (stepId === verifier?.step) return withFactoryQueue(verificationQueue, () => {
               verifier.assertCurrent();
@@ -501,6 +514,10 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         for (const error of errors) if (error.category === 'lock_wait' && error.wake_at) {
           contactRetries.set(error.record_id, Date.parse(error.wake_at));
           attempted.delete(error.record_id);
+        }
+        for (const error of errors) if (error.discoveryHold) {
+          line({event:'discovery_hold',record_id:error.record_id,step:error.step,
+            reason:error.category,detail:error.sample});
         }
         for (const error of errors) if (error.transport_attempt) {
           attempted.delete(error.record_id);

@@ -2001,3 +2001,68 @@ console.log(JSON.stringify({fixture_tool:'recovered'}));`);
   assert.equal(readFileSync(join(list,'called'),'utf8'),'GET\n');
   assert.equal(inspect(list,(db)=>db.prepare("SELECT fixture_tool FROM records WHERE _row_id='due'").get().fixture_tool),'recovered');
 });
+
+test('sealed discovery priority admits a ten-row mixed-signal cohort in order and journals a zero hold', (t) => {
+  const qualify={id:'qualification_gate',kind:'filter',type:'field_check',inputs:['qualification'],
+    conditions:[{field:'qualification',operator:'eq',value:'yes'}],on_fail:'drop'};
+  const contact={id:'find_contact',kind:'enrich',action:'tool_call',depends_on:['qualification_gate'],inputs:['_row_id'],
+    args_map:{id:'_row_id'},concurrency:1,tool:{server:'fixture',tools:['FIND'],effect:{class:'data_lookup'}},
+    output_map:{fixture_tool:'fixture_tool'},outputs:{fixture_tool:{type:'string',description:'Fixture result.'}}};
+  const weights=[0,1,1,1,2,2,3,0,3,1];
+  const ids=weights.map((_,index)=>`r${index}`);
+  const list=fixture(t,[qualify,contact],[...ids,'outside'].map((_row_id)=>({_row_id})));
+  const cfgPath=join(list,'outbound.yaml');
+  const config=JSON.parse(readFileSync(cfgPath,'utf8'));
+  config.factory_run={slice_rows:10,source_max_usd:0,daily_share_usd:1,wallets:['local'],contact_steps:['find_contact']};
+  writeFileSync(cfgPath,JSON.stringify(config));
+  const stamp=new Date().toISOString();
+  writeFileSync(join(list,'.outbound/wallet-balances.json'),JSON.stringify([{wallet:'local',balance_usd:3,observed_at:stamp}]));
+  const action=join(list,'find.mjs');
+  const log=join(list,'visited');
+  writeFileSync(action,`import {appendFileSync} from 'node:fs'; const id=process.argv[3];
+appendFileSync(${JSON.stringify(log)},id+'\\n'); if (id==='r6') {console.error('no_known_mailboxes: Hunter domain search returned 0 email entries run_id=fixture');process.exitCode=1;}
+else console.log(JSON.stringify({fixture_tool:'discovered'}));`);
+  const loader=join(list,'loader.mjs');
+  writeFileSync(loader,'export {};');
+  const scorer=join(list,'scorer.mjs');
+  writeFileSync(scorer,"export const scoreContactSignals=(row)=>Number(row.site_text);");
+  const registry=join(list,'mcp.json');
+  writeFileSync(registry,JSON.stringify({mcpServers:{fixture:{type:'command',command:'node',args:[action],
+    tools:[{slug:'FIND',input_schema:{type:'object',properties:{id:{type:'string'}}},invoke:{argv:['contact','{{id}}'],result:'stdout_json'}}]}}}));
+  const binding=join(list,'binding.json');
+  writeFileSync(binding,JSON.stringify({list_dir:list,loader,admission_priority:{step:'find_contact',module:scorer,profile:'fixture'},
+    steps:[{step:'find_contact',server:'fixture',tool:'FIND',first_arg:'contact',program:action}],
+    files:Object.fromEntries([loader,action,registry,scorer].map((file)=>[file,createHash('sha256').update(readFileSync(file)).digest('hex')]))}));
+  const db=openListDb({listDir:list,readonly:false});
+  ensureRecordColumns({db,columns:['qualification','site_text']});
+  for (const [index,id] of [...ids,'outside'].entries()) {
+    const at = new Date(Date.now()-30_000+index*1_000).toISOString();
+    db.prepare("UPDATE records SET qualification='yes',site_text=?,updated_at=? WHERE _row_id=?")
+      .run(String(weights[index] ?? 100),at,id);
+    db.prepare("INSERT INTO pipeline_events(event_id,record_id,step_id,kind,passed,reason,occurred_at) VALUES (?,?,'qualification_gate','filter',1,'',?)")
+      .run('prior-'+id,id,at);
+  }
+  db.close();
+  const invoke=(...args)=>spawnSync(process.execPath,[cli,...args],{encoding:'utf8',timeout:12_000,env:{
+    ...process.env,AO_GLOBAL_ROOT:join(list,'global'),AO_FACTORY_DISCOVERY_BINDING:binding,
+  }});
+  const first=invoke('run',list,'--until','10','ready','--budget','1','--max-rows','10','--where',"business_name != 'outside'");
+  assert.equal(JSON.parse(first.stdout).result.stop,'max_rows',first.stderr+first.stdout);
+  assert.deepEqual(readFileSync(log,'utf8').trim().split('\n'),['r6','r8','r4','r5','r1','r2','r3','r9','r0','r7']);
+  assert.equal(JSON.parse(first.stdout).result.ready,9);
+  const receipt=inspect(list,(db)=>db.prepare("SELECT reason,passed FROM pipeline_events WHERE record_id='r6' AND step_id='find_contact' ORDER BY rowid DESC").get());
+  assert.equal(receipt.passed,0);
+  assert.match(receipt.reason,/^deferred:no_known_mailboxes:[a-f0-9]{64}$/);
+  assert.equal(inspect(list,(db)=>db.prepare("SELECT disqualified_gate FROM records WHERE _row_id='r6'").get().disqualified_gate),'');
+  const again=invoke('run',list,'--until','1','ready','--budget','1','--max-rows','1','--where',"business_name='r6'");
+  assert.equal(again.status,0,again.stderr+again.stdout);
+  assert.equal(JSON.parse(again.stdout).result.stop,'no_candidates');
+  assert.equal(readFileSync(log,'utf8').trim().split('\n').length,10);
+  const write=openListDb({listDir:list,readonly:false});
+  write.prepare("UPDATE records SET site_text='changed' WHERE _row_id='r6'").run();
+  write.close();
+  const changed=invoke('run',list,'--until','1','ready','--budget','1','--max-rows','1','--where',"business_name='r6'");
+  assert.equal(JSON.parse(changed.stdout).result.stop,'max_rows',changed.stderr+changed.stdout);
+  assert.equal(readFileSync(log,'utf8').trim().split('\n').at(-1),'r6');
+  assert.equal(readFileSync(log,'utf8').trim().split('\n').length,11);
+});

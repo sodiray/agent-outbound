@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { contactQueueForWait } from '../runtime/factory-queue.js';
 import type Database from 'better-sqlite3';
 import { refusalCode, type RefusalCode } from './factory-line.js';
 
 type Db = Database.Database;
 export type ToolFailure = {
-  category: string; retryable: boolean; wake_at: string | null; site_unreachable: boolean; sample: string; refusal?: RefusalCode; originalPending?: boolean; connectWait?: boolean; originDeferred?: boolean; rowTransport?: boolean;
+  category: string; retryable: boolean; wake_at: string | null; site_unreachable: boolean; sample: string; refusal?: RefusalCode; originalPending?: boolean; connectWait?: boolean; originDeferred?: boolean; rowTransport?: boolean; discoveryHold?: boolean;
 };
 export type SliceToolFailure = ToolFailure & { step: string; record_id: string; transport_attempt?: number };
 type FaultEnvelope = { retryable?: unknown; category?: unknown; service?: unknown; failures?: { category?: unknown; service?: unknown }[] };
@@ -26,6 +27,9 @@ const cleanSample = (reason: string) => reason
 
 export const classifyToolFailure = (reason: string, at: string, siteFetch = false): ToolFailure => {
   const sample = cleanSample(reason);
+  if (/Command provider [^\n]*? exited with 1.*stderr:\s*no_known_mailboxes:/i.test(sample)) {
+    return {category:'no_known_mailboxes',retryable:false,wake_at:null,site_unreachable:false,discoveryHold:true,sample};
+  }
   if (/Command provider .*? exited with /i.test(reason) && /factory_discovery_backoff:/i.test(reason)) {
     return { category:'bucket_backoff', retryable:true, wake_at:new Date(Date.parse(at) + 60_000).toISOString(),
       site_unreachable:false, sample };
@@ -116,6 +120,18 @@ export const readRetryWindows = (db: Db, asOf: string, stepIds: Set<string>, inc
   return [...rows.values()];
 };
 
+const noMailboxReason = 'deferred:no_known_mailboxes:';
+export const noMailboxEvent = (row:Record<string,unknown>) => noMailboxReason + createHash('sha256')
+  .update(JSON.stringify([row.domain,row.website,row.site_urls,row.site_text].map((value)=>String(value ?? '')))).digest('hex');
+export const readNoMailboxHolds = (db:Db,asOf:string) => (db.prepare(`
+  SELECT r.*, e.step_id AS held_step, e.reason AS held_reason FROM pipeline_events e JOIN records r ON r._row_id=e.record_id
+  WHERE e.occurred_at<=? AND e.passed=0 AND e.reason LIKE 'deferred:no_known_mailboxes:%'
+  AND NOT EXISTS (SELECT 1 FROM pipeline_events p WHERE p.record_id=e.record_id AND p.step_id=e.step_id
+    AND p.passed=1 AND COALESCE(p.reason,'') NOT LIKE 'skipped:%' AND p.occurred_at>e.occurred_at AND p.occurred_at<=?)
+`).all(asOf,asOf) as (Record<string,unknown> & {_row_id:string;held_step:string;held_reason:string})[])
+  .filter((row)=>row.held_reason===noMailboxEvent(row))
+  .map((row)=>({record_id:row._row_id,step_id:row.held_step}));
+
 const transportReason = 'deferred:tool_error:provider_transport';
 export const readTransportCooldowns = (db: Db, asOf: string) => {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pipeline_events'").get()) return [];
@@ -164,10 +180,10 @@ export const assessSliceToolFailures = (errors: SliceToolFailure[], size: number
     || category === 'monid_ack_pending' || isProviderTransportWait(category));
   const transportWait = size > 0 && new Set(providerWaits.map(({ record_id }) => record_id)).size === size
     ? providerWaits[0] : undefined;
-  const operational = errors.filter((error) => error.category !== 'lock_wait' && error.category !== 'bucket_backoff' && !error.originDeferred && !error.rowTransport && !providerWaits.includes(error));
+  const operational = errors.filter((error) => error.category !== 'lock_wait' && error.category !== 'bucket_backoff' && !error.originDeferred && !error.rowTransport && !error.discoveryHold && !providerWaits.includes(error));
   const categories = new Set(operational.map(({ step, category }) => JSON.stringify([step, category])));
   if (whollyQueued) categories.add(queueKey);
-  const deferred = errors.filter((error) => error.wake_at);
+  const deferred = errors.filter((error) => error.wake_at || error.discoveryHold);
   const byStep = [...new Set(operational.map((item) => item.step))].map((step) => {
     const items = operational.filter((item) => item.step === step);
     const nonDeferred = new Set(items.filter((item) => !item.retryable).map((item) => item.record_id)).size;

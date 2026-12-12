@@ -1,5 +1,5 @@
 import { factoryPreparation } from './factory-preparation.js';
-import { classifyToolFailure, contactRetryMs, custodyWake, readPendingToolOriginals, readRetryWindows, transportWake, toolErrorWake, type SliceToolFailure } from './factory-tool-errors.js';
+import { classifyToolFailure, contactRetryMs, custodyWake, readPendingToolOriginals, readNoMailboxHolds, noMailboxEvent, readRetryWindows, transportWake, toolErrorWake, type SliceToolFailure } from './factory-tool-errors.js';
 import { countYieldDecision } from './yield-contracts.js';
 import { baselineFactoryClears, canaryState, configDigest, ensureFactorySchema, enterStation, isLaneRefusal, leaveStation, persistRefusal, refusalCode, refusalSummary, terminalArrival } from './factory-line.js';
 import { randomUUID } from 'node:crypto';
@@ -1057,6 +1057,7 @@ export const runPipelineDataflow = async ({
   withdrawal,
   factoryAdmission,
   factoryTransport,
+  factoryRowOrder,
   concurrency,
   clock,
 }: {
@@ -1071,6 +1072,7 @@ export const runPipelineDataflow = async ({
   withdrawal?: { batch: number; from: string };
   factoryAdmission?: <T>(stepId: string, load: () => Promise<T>) => Promise<T>;
   factoryTransport?: {steps: Set<string>; rows?: Map<string, {step_id:string; attempt_count:number}>};
+  factoryRowOrder?: string[];
   concurrency?: number;
   clock?: PipelineClock;
 }) => {
@@ -1180,7 +1182,10 @@ export const runPipelineDataflow = async ({
     const selectedRows = selectedPipeline
       ? reconciledRows.filter((record) => pipelineNameForRecord({ config, record }) === selectedPipeline)
       : reconciledRows;
-    const selectedRowsWithLimit = Number(limit || 0) > 0 ? selectedRows.slice(0, Number(limit)) : selectedRows;
+    const suppliedOrder = new Map(factoryRowOrder?.map((id,index)=>[id,index]));
+    const direction = (id:string) => suppliedOrder.get(id) ?? Number.MAX_SAFE_INTEGER;
+    const orderedRows = suppliedOrder.size ? [...selectedRows].sort((a,b)=>direction(getRecordRowId(a))-direction(getRecordRowId(b))) : selectedRows;
+    const selectedRowsWithLimit = Number(limit || 0) > 0 ? orderedRows.slice(0, Number(limit || 0)) : orderedRows;
     const selection = {
       requested: requestedRows.length,
       selected: selectedRowsWithLimit.length,
@@ -1284,7 +1289,8 @@ export const runPipelineDataflow = async ({
     const asOf = clockIso(clock);
     const recovering = new Map(factoryTransport?.rows);
     const coolingSteps = factory ? new Set([...readRetryWindows(db, asOf, configuredStepIds),
-      ...readPendingToolOriginals(db, asOf, configuredStepIds)]
+      ...readPendingToolOriginals(db, asOf, configuredStepIds),
+      ...readNoMailboxHolds(db,asOf).filter(({step_id})=>!explicitStepIds.has(step_id))]
       .filter(({record_id,step_id}) => recovering.get(record_id)?.step_id !== step_id)
       .map(({ record_id, step_id }) => JSON.stringify([record_id, step_id]))) : new Set<string>();
     const timeReady = makeTimeReadiness({ db, clock, config });
@@ -1862,6 +1868,12 @@ export const runPipelineDataflow = async ({
           }
           summary.errors.push({ step: step.id, record_id: recordId, error: reason, refusal: denial });
           return { record: refreshRecord({ db, record: recordState.record }), resolved: false, errored: true };
+        }
+        if (failedTool?.discoveryHold && factoryAdmission) {
+          insertPipelineEvent({db,event:{event_id:randomUUID(),record_id:recordId,step_id:step.id,kind:step.kind,
+            passed:false,reason:noMailboxEvent(recordState.record),occurred_at:now}});
+          toolFailures.push({step:step.id,record_id:recordId,...failedTool});
+          return {record:recordState.record,resolved:false,errored:true};
         }
         const persisted = await persistOutcome(recordState, step, outcome);
         if (failedTool) {
