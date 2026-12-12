@@ -1777,7 +1777,10 @@ test('full status uses one shared hourly mailbox count, deduped across sibling l
       encoding:'utf8',env:{...process.env,AO_GLOBAL_ROOT:join(parent,'global'),AO_FACTORY_MAILBOX_EVIDENCE:'find_contact:lead_email'},
     });
     assert.equal(result.status,0,result.stderr+result.stdout);
-    const rows=JSON.parse(result.stdout).mailboxes.rows;
+    const board=JSON.parse(result.stdout);
+    assert.equal(board.queue.rows[0].queue,'provider:contacts');
+    assert.deepEqual(board.queue.rows[0].buckets,[]);
+    const rows=board.mailboxes.rows;
     assert.equal(rows.length,1);
     assert.equal(rows[0].mailboxes_per_hour,3);
     assert.equal(rows[0].lanes,2);

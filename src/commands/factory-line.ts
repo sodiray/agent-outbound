@@ -245,7 +245,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
 };
 
 const defaultTopics = ['summary'];
-export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor', 'mailboxes', 'acks'];
+export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor', 'queue', 'mailboxes', 'acks'];
 
 const statusDirectories = (list: string, all: boolean) => {
   const parent = resolveListDir(list || '.');
@@ -291,8 +291,15 @@ export const statusCommand = ({ list, all, flags, asOf, since, stage }: {
 const cell = (value: unknown) => value === null || value === undefined ? '—' :
   (Array.isArray(value) ? value.join(', ') : typeof value === 'object' ? JSON.stringify(value) : String(value)).replaceAll('|', '\\|').replace(/[\r\n]+/g, ' ');
 export const statusMarkdown = (sections: Record<string, Section>) => Object.entries(sections).map(([topic, section]) => {
-  const cols = [...new Set(section.rows.flatMap(Object.keys))];
-  const rows = cols.length ? section.rows : [{ result: 'none' }];
+  const rowsForOutput = topic === 'queue' ? section.rows.map(({holders, buckets, holder, ...row}) => ({
+    ...row,
+    holders: (holders as {lane: string | null; pid: number; bucket: string | null}[])
+      .map((item) => `${item.lane ?? item.pid}${item.bucket ? ` (${item.bucket})` : ''}`).join(', ') || 'none',
+    buckets: (buckets as {bucket: string; holders: number; waiting: number}[])
+      .map((item) => `${item.bucket} ${item.holders} held/${item.waiting} waiting`).join(' · ') || 'none',
+  })) : section.rows;
+  const cols = [...new Set(rowsForOutput.flatMap(Object.keys))];
+  const rows = cols.length ? rowsForOutput : [{ result: 'none' }];
   const headers = cols.length ? cols : ['result'];
   const table = (values: unknown[]) => `| ${values.map(cell).join(' | ')} |`;
   return [
