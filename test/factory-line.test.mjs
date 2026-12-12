@@ -1259,7 +1259,7 @@ test('tool cooldowns persist, skip old work and stop only at a repeat or half of
   assert.equal(provider.payload.stop, 'until_total', provider.result.stderr);
   assert.equal(provider.events.filter(({event}) => event === 'provider_wait').length, 1);
   assert.equal(provider.events.filter(({event}) => event === 'provider_resume').length, 1);
-  assert.deepEqual(readFileSync(join(provider.list,'requests.log'),'utf8').trim().split('\n'), ['transport','ok','ok','ok']);
+  assert.deepEqual(readFileSync(join(provider.list,'requests.log'),'utf8').trim().split('\n').sort(), ['ok','ok','ok','transport']);
   const custody = runCase('pending original', ['monid_ack_pending','ok','ok','ok','ok','ok'], {custody:true,max:5});
   assert.equal(custody.payload.stop,'max_rows',custody.result.stderr);
   assert.doesNotMatch(readFileSync(join(custody.list,'requests.log'),'utf8'),/monid_ack_pending/);

@@ -1,4 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { isBudgetExceededError } from '../runtime/contract.js';
+
+const singleAttempt = new AsyncLocalStorage<boolean>();
+export const withSingleToolAttempt = <T>(run: () => Promise<T>) => singleAttempt.run(true, run);
+export const isSingleToolAttempt = () => singleAttempt.getStore() === true;
 
 /**
  * Structured HTTP status on a provider error, when the transport/provider

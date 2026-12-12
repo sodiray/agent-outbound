@@ -94,6 +94,7 @@ export const readPendingToolOriginals = (db: Db, asOf: string, stepIds: Set<stri
   const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   const sources = [
     { table: 'errored_events', filter: "(e.error LIKE '%monid_ack_pending%' OR e.error LIKE '%monid_lease_expired%' OR e.error LIKE '%Monid submit is awaiting an acknowledged run ID%')" },
+    { table: 'pipeline_events', filter: "e.reason='deferred:tool_error:provider_transport'" },
     { table: 'refusals', filter: "e.code IN ('monid_ack_pending','monid_lease_expired')" },
   ].filter(({ table }) => exists.get(table));
   return sources.flatMap(({ table, filter }) => db.prepare(`SELECT DISTINCT e.record_id,e.step_id FROM ${table} e

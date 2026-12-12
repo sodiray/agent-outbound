@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { withSingleToolAttempt } from '../orchestrator/lib/provider-retry.js';
 import { readConfig } from '../orchestrator/lib/config.js';
 import { factoryPreparation } from '../orchestrator/pipeline/factory-preparation.js';
 import { hasUnapprovedPipelineReview, runPipelineDataflow } from '../orchestrator/pipeline/dataflow.js';
@@ -398,7 +399,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         const pipeline = await runPipelineDataflow({
           listDir, where: `_row_id IN (${idsSql(scope)})`,
           factoryAdmission: (stepId, execute) => contacts.has(stepId)
-            ? withFactoryQueue(contactQueue, execute, policy.contact_gap_ms, undefined, listDir) : execute(),
+            ? withFactoryQueue(contactQueue, () => withSingleToolAttempt(execute), policy.contact_gap_ms, undefined, listDir)
+            : withSingleToolAttempt(execute),
         });
         state.considered += 'records_in' in pipeline ? pipeline.records_in : 0;
         const arrivals = scopeArrivals(scope, snapshot.through);

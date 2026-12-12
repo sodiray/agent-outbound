@@ -4,7 +4,7 @@ import { collectProviderToolUsage } from '../../runtime/providers/usage.js';
 import { isBudgetExceededError } from '../../runtime/contract.js';
 import { assertToolCallEffectsAllowed } from '../../policy/tool-effects.js';
 import { readConfig } from '../../lib/config.js';
-import { isRetryableProviderError, markProviderCallTimedOut, providerCallTimedOut } from '../../lib/provider-retry.js';
+import { isRetryableProviderError, isSingleToolAttempt, markProviderCallTimedOut, providerCallTimedOut } from '../../lib/provider-retry.js';
 import { stageInputRecord } from '../../lib/stage-inputs.js';
 
 type ToolCallActionInput = {
@@ -446,7 +446,9 @@ export const runProviderWaterfall = async ({
       if (providerCallTimedOut(error)) timedOut = true;
       const detail = String((error as Error)?.message || error);
       errors.push(`${label}: ${detail}`);
-      if (externalSend) break;
+      if (externalSend || (isSingleToolAttempt() && (providerCallTimedOut(error)
+        || /(?:Command provider .+ exited with|monid_ack_pending|monid_lease_expired|fetch failed)/i.test(detail)
+        || isRetryableToolError(error)))) break;
       const more = i < chain.length - 1;
       if (!more) break;
       // Resolve / not-connected: advance so a configured fallback can try.

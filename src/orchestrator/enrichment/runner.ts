@@ -27,6 +27,7 @@ import { nullableBoolean, nullableNumber, nullableString } from '../actions/sche
 import { formatErrorMessage } from '../lib/error-format.js';
 import {
   isNonRetryableProviderError,
+  isSingleToolAttempt,
   providerCallTimedOut,
   providerRetryAfter,
 } from '../lib/provider-retry.js';
@@ -2073,7 +2074,8 @@ export const executeEnrichmentStepOnRecords = async ({
       // second attempt.
       const authorDeclaredSideEffect = (step as { side_effecting?: unknown })?.side_effecting === true;
       const nonRetryable = isNonRetryableProviderError(error);
-      const deferred = Boolean(providerRetryAfter(error)) || authorDeclaredSideEffect || providerCallTimedOut(error);
+      const deferred = Boolean(providerRetryAfter(error)) || authorDeclaredSideEffect || providerCallTimedOut(error)
+        || (String(stepConfig.action ?? '').trim().toLowerCase() === 'tool_call' && isSingleToolAttempt());
       if (nonRetryable || deferred) {
         recordFailure({
           error,
