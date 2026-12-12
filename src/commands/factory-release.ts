@@ -30,7 +30,7 @@ const manifest = z.object({
   candidate: z.string(), runner_sha256: hash,
   installer: z.string(), installer_sha256: hash, files: z.record(hash),
   environment: z.record(z.string()).default({}),
-  lane_config: laneConfigChanges.default({}),
+  lane_config: laneConfigChanges.optional(),
 }).strict();
 const request = z.object({manifest, queued_at:z.string().datetime(), max_chain_ms:z.number().int().positive()});
 type Request = z.infer<typeof request>;
@@ -85,12 +85,15 @@ export const stageFactoryRelease = (release: string, lanes: string[], stageDir: 
     const name = listDir.split('/').at(-1);
     const entry = manifest.parse(readLocal(join(stageDir,`${name}.supervisor-release.json`)));
     assertIdentity(entry,listDir);
-    assertConfig(listDir,configFiles.flatMap((name)=>entry.lane_config[name] ? [[name,entry.lane_config[name].before] as const] : []));
+    const changes = entry.lane_config ?? {};
+    assertConfig(listDir,configFiles.flatMap((name)=>changes[name] ? [[name,changes[name].before] as const] : []));
     if (entry.release !== release || digest(readFileSync(wrapper(listDir))) !== entry.before) {
       throw new Error(`${name}: approved release or live wrapper preimage differs.`);
     }
     if (existsSync(pending(listDir))) throw new Error(`${name}: a release is already pending.`);
-    return {manifest:entry,queued_at:new Date().toISOString(),max_chain_ms:Math.max(1,Math.floor(minutes*60_000))};
+    const {lane_config,...legacy} = entry;
+    const wire = lane_config && Object.keys(lane_config).length ? entry : legacy;
+    return {manifest:wire,queued_at:new Date().toISOString(),max_chain_ms:Math.max(1,Math.floor(minutes*60_000))};
   });
   mkdirSync(directory(),{recursive:true});
   for (const entry of entries) {
@@ -106,6 +109,7 @@ export const stageFactoryRelease = (release: string, lanes: string[], stageDir: 
 
 export const applyFactoryRelease = async (listDir: string, queued: Request, leaseOwner?: string) => {
   const {manifest:entry} = queued;
+  const changes = entry.lane_config ?? {};
   const before = () => digest(readFileSync(wrapper(listDir))) === entry.before;
   const original = configFiles.map((name)=>[name,configFileHash(listDir,name)] as const);
   const unchanged = () => {
@@ -124,7 +128,7 @@ export const applyFactoryRelease = async (listDir: string, queued: Request, leas
   try {
     assertIdentity(entry,listDir);
     if (!before()) throw new Error('Live wrapper preimage differs.');
-    assertConfig(listDir,original.map(([name,sha256])=>[name,entry.lane_config[name] ? entry.lane_config[name].before : sha256]));
+    assertConfig(listDir,original.map(([name,sha256])=>[name,changes[name] ? changes[name].before : sha256]));
     const candidate = await import(pathToFileURL(runnerPath(entry)).href) as {factoryRunCommand?: Runner};
     if (typeof candidate.factoryRunCommand !== 'function') throw new Error('Candidate factory-run ABI is unavailable.');
     transaction.started=true;
@@ -132,7 +136,7 @@ export const applyFactoryRelease = async (listDir: string, queued: Request, leas
     if (digest(readFileSync(wrapper(listDir))) !== entry.after) throw new Error('Installed wrapper hash differs.');
     const receipt = z.object({release:sha,wrapper_after:hash,at:z.string().datetime({offset:true})}).parse(JSON.parse(stdout));
     if (receipt.release !== entry.release || receipt.wrapper_after !== entry.after) throw new Error('Install receipt mismatches the stage.');
-    assertConfig(listDir,original.map(([name,sha256])=>[name,entry.lane_config[name] ? entry.lane_config[name].after : sha256]));
+    assertConfig(listDir,original.map(([name,sha256])=>[name,changes[name] ? changes[name].after : sha256]));
     const {config,errors} = readConfig(listDir);
     if (errors.length || !config.canary || !config.factory_run) {
       throw new Error(`Installed lane configuration cannot be resumed: ${errors.join('; ') || 'missing canary or factory policy'}`);

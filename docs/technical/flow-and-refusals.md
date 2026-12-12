@@ -384,7 +384,9 @@ coverage and keeps verification and ready counts separate.
 ## Supervisor release boundary
 
 A staged lane release binds a candidate, runner, installer and the exact
-old and proposed wrapper digests. The supervisor installs only after the
+old and proposed wrapper digests. Wrapper-only manifests retain the original
+wire shape so a still-running older supervisor can read the next queue entry.
+A waiting release is checked before a new supervisor's first slice. The supervisor also installs after the
 current slice settles, during a wallet or provider wait, between target
 runs, or before a normal exit. A staged maximum chain age makes healthy
 runs yield at the next slice boundary. It never interrupts an executing

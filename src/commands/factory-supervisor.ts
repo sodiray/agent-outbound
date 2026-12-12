@@ -125,6 +125,10 @@ export const superviseFactoryRun = async ({ total, runCap, walletInterval, ...ar
           await acquire();
           const beforeRun = checkpoint();
           if (beforeRun) return finish(beforeRun.reason,beforeRun.detail,beforeRun.reason==='interrupted' ? 130 : 1);
+          if (state.runs === 0 && await install(true)) {
+            const afterInstall = checkpoint();
+            if (afterInstall) return finish(afterInstall.reason,afterInstall.detail,afterInstall.reason==='interrupted' ? 130 : 1);
+          }
           update({runs:state.runs+1});
           const result = await worker.run({
             ...args, list:listDir, budget:Math.max(0,runCap-tranche.charged), maxRows:args.maxRows-tranche.considered,

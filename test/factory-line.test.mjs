@@ -1799,8 +1799,9 @@ test('full status uses one shared hourly mailbox count, deduped across sibling l
 });
 
 test('supervisor applies a staged release only after settlement and retains scope on install or rollback', async (t) => {
-  for (const mode of ['approved','bad-receipt','undeclared']) {
-    const fail=mode!=='approved';
+  for (const mode of ['approved','bad-receipt','undeclared','startup']) {
+    const starting=mode==='startup';
+    const fail=mode==='bad-receipt'||mode==='undeclared';
     const list = fixture(t,[{
       id:'lookup',kind:'enrich',action:'tool_call',inputs:['_row_id'],args_map:{id:'_row_id'},
       tool:{server:'fixture',tools:['LOOKUP'],effect:{class:'data_lookup'}},output_map:{found:'found'},
@@ -1844,7 +1845,7 @@ test('supervisor applies a staged release only after settlement and retains scop
     const before='before\n';
     const after='after\n';
     const configBefore=readFileSync(configPath,'utf8');
-    const configAfter=JSON.stringify({...config,canary:{...config.canary,pass_floor:0.9}});
+    const configAfter=starting ? configBefore : JSON.stringify({...config,canary:{...config.canary,pass_floor:0.9}});
     writeFileSync(wrapper,before);
     writeFileSync(candidate,'');
     writeFileSync(runner,`
@@ -1867,10 +1868,10 @@ test('supervisor applies a staged release only after settlement and retains scop
         appendFileSync(${JSON.stringify(logfile)},'rolled back\\n');
         process.exit(0);
       }
-      if(!readFileSync(${JSON.stringify(logfile)},'utf8').includes('settled in-001')) process.exit(6);
+      if(!${starting} && !readFileSync(${JSON.stringify(logfile)},'utf8').includes('settled in-001')) process.exit(6);
       writeFileSync(path,${JSON.stringify(after)});
       writeFileSync(lane+'/outbound.yaml',${JSON.stringify(configAfter)});
-      appendFileSync(${JSON.stringify(logfile)},'install after settlement\\n');
+      appendFileSync(${JSON.stringify(logfile)},${JSON.stringify(starting ? 'install before first slice\n' : 'install after settlement\n')});
       if(${mode==='bad-receipt'}) console.log('invalid readback');
       else console.log(JSON.stringify({release,wrapper_after:${JSON.stringify(digest(after))},at:new Date().toISOString()}));
     `,{mode:0o700});
@@ -1880,7 +1881,7 @@ test('supervisor applies a staged release only after settlement and retains scop
       protocol:1,release:'a012345',lane:list,before:digest(before),after:digest(after),candidate,installer,
       installer_sha256:digestFile(installer),runner_sha256:digestFile(runner),
       files:{'cli.js':digestFile(candidate),'commands/factory-run.js':digestFile(runner)},
-      lane_config:mode==='undeclared' ? {} : {'outbound.yaml':{before:digest(configBefore),after:digest(configAfter)}},
+      lane_config:mode==='undeclared'||starting ? {} : {'outbound.yaml':{before:digest(configBefore),after:digest(configAfter)}},
     };
     writeFileSync(manifestPath,JSON.stringify({...manifest,lane_config:{
       ...manifest.lane_config,'../../shared/tools/selector.mjs':{before:digest(before),after:digest(after)},
@@ -1889,6 +1890,14 @@ test('supervisor applies a staged release only after settlement and retains scop
     assert.notEqual(refused.status,0);
     assert.match(refused.stdout+refused.stderr,/shared\/tools\/selector\.mjs/);
     writeFileSync(manifestPath,JSON.stringify(manifest));
+    const stageRelease=()=>command(list,'release','stage','a012345','--lanes',list,'--stage-dir',stage,'--max-chain-minutes','0.0001');
+    if(starting){
+      const queued=stageRelease();
+      assert.equal(queued.status,0,queued.stdout+queued.stderr);
+      const dir=join(list,'global','factory-release');
+      const saved=JSON.parse(readFileSync(join(dir,readdirSync(dir).find((name)=>name.endsWith('.pending.json'))),'utf8'));
+      assert.equal(Object.hasOwn(saved.manifest,'lane_config'),false);
+    }
     const scope="_row_id LIKE 'in-%'";
     const child=spawn(process.execPath,[cli,'run',list,'--until','3','ready','--until-total','3','--run-cap-usd','1',
       '--max-rows','3','--where',scope,'--keep-alive','--wallet-interval','0.05'],
@@ -1903,14 +1912,18 @@ test('supervisor applies a staged release only after settlement and retains scop
     }
     assert.ok(readdirSync(list).includes('first'),output.stdout+output.stderr);
     assert.equal(readFileSync(firstMarker,'utf8'),'started');
-    const staged=command(list,'release','stage','a012345','--lanes',list,'--stage-dir',stage,'--max-chain-minutes','0.0001');
-    assert.equal(staged.status,0,staged.stdout+staged.stderr);
-    assert.equal(readFileSync(wrapper,'utf8'),before);
+    if(!starting){
+      const queued=stageRelease();
+      assert.equal(queued.status,0,queued.stdout+queued.stderr);
+    }
+    assert.equal(readFileSync(wrapper,'utf8'),starting?after:before);
     writeFileSync(join(list,'continue'),'yes');
     assert.equal(await exit,0,output.stdout+output.stderr);
     assert.equal(JSON.parse(output.stdout).result.stop,'until_total');
     const trace=readFileSync(logfile,'utf8').trim().split('\n');
-    assert.deepEqual(trace,[
+    assert.deepEqual(trace,starting?[
+      'install before first slice','new runner '+JSON.stringify([scope,3]),'settled in-001','settled in-002','settled in-003',
+    ]:[
       'settled in-001','install after settlement',fail ? 'rolled back' : 'new runner '+JSON.stringify([scope,2]),
       'settled in-002','settled in-003',
     ]);
