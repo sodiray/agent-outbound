@@ -1,3 +1,4 @@
+import { factoryMonidAcks } from './factory-monid-acks.js';
 import { factoryMailboxRate } from './factory-mailboxes.js';
 import { readContactQueue, verificationQueue } from '../orchestrator/runtime/factory-queue.js';
 import { readSupervisor, supervisorLine } from './factory-supervisor-state.js';
@@ -235,6 +236,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
           ? `c${canary.confidence} · ${Math.round(canary.fraction * 100)}% · next ${canary.next_in ?? '—'}` : 'off' },
       ],
     };
+    if (topics.includes('acks')) available.acks = factoryMonidAcks(listDir, String(config.list?.name || basename(listDir)), now);
     if (topics.includes('wallets')) available.wallets = readWalletObservations(listDir, asOf);
     return { available, alerted: flags.length > 0 };
   } finally {
@@ -243,7 +245,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
 };
 
 const defaultTopics = ['summary'];
-export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor', 'mailboxes'];
+export const fullStatusTopics = ['stages', 'refusals', 'spend', 'wallets', 'canary', 'stalls', 'yield', 'supervisor', 'mailboxes', 'acks'];
 
 const statusDirectories = (list: string, all: boolean) => {
   const parent = resolveListDir(list || '.');

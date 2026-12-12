@@ -398,3 +398,12 @@ run. An existing judgment stop still requires a decision. The process
 starts with its installed supervisor kernel, so changes to that kernel
 take effect on the next start. A supervisor started before this protocol
 needs one quiet-boundary bootstrap swap.
+
+## Pending Monid acknowledgements
+
+`status --full` and `status --acks` read the registry and ledger locally
+to show unresolved Monid originals by lane, tool and route. Ages come
+from the original submission time. The table separates leases eligible
+for expiry from archived claims still held for original reconciliation.
+Expiry preserves the original input and reservation. Unattributed
+registry claims are outside the per-lane counts.

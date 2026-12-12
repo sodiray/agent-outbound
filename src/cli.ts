@@ -407,7 +407,7 @@ const printHelp = () => {
   process.stdout.write(`  run <list> --keep-alive --until N ready --until-total N --run-cap-usd USD [--wallet-interval SECONDS] [--max-rows N] [--where SQL]\n`);
   process.stdout.write(`  withdraw <list> --since-batch SEQ [--from-step ID] [--dry-run|--yes]\n`);
   process.stdout.write(`  release stage SHA --lanes LANE[,LANE] --stage-dir DIR [--max-chain-minutes 10]\n`);
-  process.stdout.write(`  status <list> [--all] [--stages|--refusals|--spend|--wallets|--canary|--stalls|--yield|--supervisor|--full] [--stage ID] [--since 1h] [--as-of ISO] [--md|--json]\n`);
+  process.stdout.write(`  status <list> [--all] [--stages|--refusals|--spend|--wallets|--canary|--stalls|--yield|--supervisor|--acks|--full] [--stage ID] [--since 1h] [--as-of ISO] [--md|--json]\n`);
   process.stdout.write(`  canary list|show|review|resume|void <list> [SEQ] [--include-void] [--from-seq N --through-seq M] [--verdict pass|fail] [--note TEXT] [--decision TEXT] [--reviewer NAME]\n  canary show <list> SEQ [--json]\n`);
   process.stdout.write(`  canary baseline <list> [--legacy-ids FILE --through ISO]\n`);
   process.stdout.write(`  pipeline <list> [--where SQL] [--limit N] [--dry-run] [--sample N] [--concurrency N] [--rerun-step ID]\n`);
