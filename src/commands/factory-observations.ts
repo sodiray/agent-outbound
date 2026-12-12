@@ -4,6 +4,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { getEnv } from '../orchestrator/runtime/env.js';
+import { openListDb } from '../orchestrator/runtime/db.js';
 import { withFactoryQueue } from '../orchestrator/runtime/factory-queue.js';
 import { getGlobalModelsPath, getInternalDir } from '../orchestrator/runtime/paths.js';
 
@@ -41,25 +42,81 @@ export const alive = (pid: number) => {
   catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
 };
 
+const stallMs = 600_000;
+type SliceObservation = { phase: string; ids: string[]; count: number; started_at: string };
+type Stall = { flag: 'STALL'; stage: string; waiting: number; oldest_age_min: number; threshold_min: number; stalled_at: string };
+type RunObservation = { pid: number; run_id: string; started_at: string; ended_at?: string; slice?: SliceObservation; stall?: Stall };
+type RunWindow = { started: number; ended: number | null; runId?: string; slice?: SliceObservation; stall?: Stall };
+
 export const observeFactoryRun = (listDir: string, runId: string) => {
-  const observation = { pid: process.pid, run_id: runId, started_at: isoNow() };
-  atomicJson(runFile(listDir), observation);
-  return () => atomicJson(runFile(listDir), { ...observation, ended_at: isoNow() });
+  const observation: RunObservation = { pid: process.pid, run_id: runId, started_at: isoNow() };
+  const save = () => atomicJson(runFile(listDir), observation);
+  save();
+  return {
+    begin: (phase: string, ids: string[], count = ids.length) => {
+      observation.slice = { phase, ids, count, started_at: isoNow() };
+      save();
+    },
+    settle: () => { delete observation.slice; save(); },
+    stall: () => {
+      if (observation.stall || !observation.slice) return observation.stall;
+      if (Date.now() - when(observation.slice.started_at) < stallMs) return undefined;
+      const db = openListDb({ listDir, readonly: true });
+      try {
+        const flag = readFactoryStall(db, {
+          started: when(observation.started_at), ended: null, runId, slice: observation.slice,
+        },Date.now());
+        if (flag) { observation.stall = flag; save(); }
+        return flag;
+      } finally { db.close(); }
+    },
+    finish: () => { observation.ended_at = isoNow(); save(); },
+  };
 };
 
-export const factoryRunWindow = (listDir: string, now: number) => {
+export const factoryRunWindow = (listDir: string, now: number): RunWindow | null => {
   const raw = object(readLocal(runFile(listDir)));
   const started = when(raw.started_at);
   const ended = when(raw.ended_at);
   const pid = raw.pid;
   const runId = typeof raw.run_id === 'string' ? raw.run_id : undefined;
   if (!Number.isFinite(started) || started > now) return null;
-  if (Number.isFinite(ended) && ended <= now) return { started, ended, runId };
+  const slice = raw.slice as SliceObservation | undefined;
+  const stall = raw.stall as Stall | undefined;
+  if (Number.isFinite(ended) && ended <= now) return { started, ended, runId, slice, stall };
   if ((Number.isFinite(ended) && ended > now) ||
       (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && alive(pid))) {
-    return { started, ended: null, runId };
+    return { started, ended: null, runId, slice, stall };
   }
   return null;
+};
+
+export const readFactoryStall = (db: ReturnType<typeof openListDb>, run: RunWindow | null, now: number): Stall | undefined => {
+  if (!run) return;
+  if (run.stall && when(run.stall.stalled_at) <= now && (run.ended === null || now - run.ended <= stallMs)) return run.stall;
+  if (run.ended !== null || !run.slice) return;
+  const { phase, ids, count, started_at } = run.slice;
+  const started = when(started_at);
+  if (!Number.isFinite(started) || started < run.started || now - started < stallMs || !count) return;
+  const hasStations = db.prepare("SELECT 1 FROM sqlite_master WHERE name='stage_transitions' AND type='table'").get();
+  const asOf = new Date(now).toISOString();
+  const sqlIds = JSON.stringify(ids);
+  const last = hasStations && ids.length ? (db.prepare(`
+    SELECT MAX(left_at) AS last FROM stage_transitions
+    WHERE record_id IN (SELECT value FROM json_each(?)) AND left_at BETWEEN ? AND ?
+      AND outcome IN ('passed','rejected') AND stage NOT LIKE '@%'
+  `).get(sqlIds, started_at, asOf) as { last: string | null }).last : null;
+  const progress = Math.max(started, last ? when(last) : 0);
+  if (now - progress < stallMs) return;
+  const station = hasStations && ids.length ? db.prepare(`
+    SELECT stage,COUNT(*) AS waiting, MIN(entered_at) AS oldest FROM stage_transitions
+    WHERE record_id IN (SELECT value FROM json_each(?)) AND entered_at<=?
+      AND (left_at IS NULL OR left_at>?) AND stage NOT LIKE '@%'
+    GROUP BY stage ORDER BY oldest LIMIT 1
+  `).get(sqlIds,asOf,asOf) as { stage: string; waiting: number; oldest: string } | undefined : undefined;
+  return { flag:'STALL', stage:station?.stage ?? phase, waiting:station?.waiting ?? count,
+    oldest_age_min:Math.round((now - (station ? when(station.oldest) : started)) / 60_000),
+    threshold_min:stallMs / 60_000, stalled_at:new Date(progress + stallMs).toISOString() };
 };
 
 const entriesAt = (listDir: string, at: number): WalletEntry[] => {

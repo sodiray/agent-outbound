@@ -3,7 +3,7 @@ import { refusalCode, type RefusalCode } from './factory-line.js';
 
 type Db = Database.Database;
 export type ToolFailure = {
-  category: string; retryable: boolean; wake_at: string | null; site_unreachable: boolean; sample: string; refusal?: RefusalCode; originalPending?: boolean; connectWait?: boolean;
+  category: string; retryable: boolean; wake_at: string | null; site_unreachable: boolean; sample: string; refusal?: RefusalCode; originalPending?: boolean; connectWait?: boolean; originDeferred?: boolean;
 };
 export type SliceToolFailure = ToolFailure & { step: string; record_id: string };
 type FaultEnvelope = { retryable?: unknown; category?: unknown; service?: unknown; failures?: { category?: unknown; service?: unknown }[] };
@@ -56,8 +56,12 @@ export const classifyToolFailure = (reason: string, at: string, siteFetch = fals
   const category = providerTransport ? 'provider_transport' : primary || (http ? `http_${http}` : /\b(?:timed out|timeout|etimedout)\b/i.test(reason) ? 'timeout' : 'tool_failure');
   const retryable = payload?.retryable === true && !site_unreachable && !refusal && !providerDenied;
   const connectWait = retryable && /^(?:und_err_)?connect_timeout$/i.test(category);
+  const originDeferred = siteFetch && retryable && faults.length > 0
+    && faults.every((item) => item.service === 'first_party')
+    && /^(?:http_5\d\d|(?:und_err_)?connect_timeout|econnreset|etimedout|timeout|und_err_socket)$/i.test(category);
   return { category, retryable, site_unreachable, sample, ...(refusal ? { refusal } : {}),
     ...(originalPending ? { originalPending } : {}), ...(connectWait ? { connectWait } : {}),
+    ...(originDeferred ? { originDeferred } : {}),
     wake_at: retryable ? new Date(Date.parse(at) + (interval(category) || 6) * hours).toISOString() : null };
 };
 
@@ -123,7 +127,7 @@ export const assessSliceToolFailures = (errors: SliceToolFailure[], size: number
     || category === 'monid_ack_pending' || isProviderTransportWait(category));
   const transportWait = size > 0 && new Set(providerWaits.map(({ record_id }) => record_id)).size === size
     ? providerWaits[0] : undefined;
-  const operational = errors.filter((error) => error.category !== 'lock_wait' && !providerWaits.includes(error));
+  const operational = errors.filter((error) => error.category !== 'lock_wait' && !error.originDeferred && !providerWaits.includes(error));
   const categories = new Set(operational.map(({ step, category }) => JSON.stringify([step, category])));
   if (whollyQueued) categories.add(queueKey);
   const deferred = errors.filter((error) => error.wake_at);

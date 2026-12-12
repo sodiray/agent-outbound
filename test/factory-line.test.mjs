@@ -111,7 +111,7 @@ test('cold backlog, active stall and ended-run grace retain station ages', async
   assert.equal(sections.stages.as_of, '2026-12-10T19:00:00.000Z');
   const markdown = command(list, ...args, '--md');
   assert.match(markdown.stdout, /^## summary\n/m);
-  assert.match(markdown.stdout, /\| Flow \| BACKLOG/);
+  assert.match(markdown.stdout, /\| Backlog \| 50 waiting outside live slice/);
   assert.doesNotMatch(markdown.stdout, /median_age_min|^## stages/m);
   const all = command(list, ...args, '--all', '--json');
   assert.equal(all.status, 0, all.stdout + all.stderr);
@@ -120,16 +120,21 @@ test('cold backlog, active stall and ended-run grace retain station ages', async
   assert.equal(JSON.parse(command(list, ...args, '--stage', 'strict_email_gate', '--json').stdout).stage.rows.length, 61);
   const active = join(list, '.outbound/factory-run-active.json');
   const started_at = '2026-12-10T18:40:00.000Z';
-  const writeRun = (ended_at) => writeFileSync(active, JSON.stringify({ pid: process.pid, started_at, ended_at }));
+  const writeRun = (ended_at, stall) => writeFileSync(active, JSON.stringify({ pid: process.pid, started_at, ended_at, stall,
+    slice:{phase:'pipeline',ids:['row-001'],count:1,started_at} }));
   const flowAt = (time) => command(list, 'status', list, '--as-of', `2026-12-10T${time}:00Z`);
   writeRun();
   assert.match(flowAt('18:40').stdout, /\| Flow \| clear/);
   assert.equal(flowAt('18:49').status, 0);
   assert.equal(flowAt('18:50').status, 1);
   assert.match(flowAt('18:50').stdout, /STALL strict_email_gate/);
-  writeRun('2026-12-10T18:51:00.000Z');
+  const observed = JSON.parse(command(list,'status',list,'--as-of','2026-12-10T18:50:00Z','--stalls','--json').stdout);
+  const stall = observed.stalls.rows.find((row) => row.flag === 'STALL');
+  assert.equal(stall.waiting,1);
+  assert.equal(observed.stalls.rows.find((row) => row.flag==='BACKLOG').waiting,49);
+  writeRun('2026-12-10T18:51:00.000Z',stall);
   assert.equal(flowAt('19:01').status, 1);
-  assert.match(flowAt('19:02').stdout, /BACKLOG/);
+  assert.match(flowAt('19:02').stdout, /Backlog/);
   writeRun('2026-12-10T18:45:00.000Z');
   assert.equal(flowAt('18:52').status, 0);
 });
@@ -361,7 +366,7 @@ test('watch any applies one cutoff to every event class and old canaries cannot 
   addBatch(andon,2,older,'fail');
   const stall = fixture(t,[{kind:'review',id:'strict_email_gate'}],sample(1));
   await runPipelineDataflow({listDir:stall,clock:older});
-  writeFileSync(join(stall,'.outbound/factory-run-active.json'),JSON.stringify({pid:process.pid,started_at:older}));
+  writeFileSync(join(stall,'.outbound/factory-run-active.json'),JSON.stringify({pid:process.pid,started_at:older,slice:{phase:'pipeline',ids:['row-001'],count:1,started_at:older}}));
   for (const [list,type] of [[inactive,'run-end'],[canary,'next-canary'],[andon,'andon'],[stall,'stall']]) {
     assert.equal((await report(list)).exit,2,type);
     assert.equal((await report(list,'1h')).condition,type);
@@ -1233,16 +1238,19 @@ test('tool cooldowns persist, skip old work and stop only at a repeat or half of
       assert.equal(Date.parse(row.wake_at)-Date.parse(row.occurred_at), (row.reason.endsWith('http_429') ? 24 : 6)*3_600_000);
     }
   });
-  const again = runCase('repeat', ['http_521','ok','ok','ok','http_521','http_521','http_521','http_521','ok']);
+  const cooled = runCase('MEP origin transport', ['http_500','connect_timeout','http_502','econnreset','http_500','connect_timeout','etimedout','http_502','ok']);
+  assert.equal(cooled.payload.stop,'max_rows',cooled.result.stderr);
+  assert.ok(!cooled.events.some((entry) => entry.code === 'tool_error'));
+  const again = runCase('repeat', ['crawl_empty_content','ok','ok','ok','crawl_empty_content','crawl_empty_content','crawl_empty_content','crawl_empty_content','ok']);
   assert.equal(again.payload.stop,'tool_error',again.result.stderr);
   assert.equal(again.payload.slices,2);
   const refusal = again.events.find((entry) => entry.code === 'tool_error');
-  assert.deepEqual(refusal.categories,{http_521:4});
+  assert.deepEqual(refusal.categories,{crawl_empty_content:4});
   assert.equal(refusal.step,'fetch_verify_site');
   assert.equal(refusal.retryable,true);
   assert.doesNotMatch(refusal.detail,/ExperimentalWarning|trace-warnings/);
   const board = command(again.list,'status',again.list,'--refusals','--json');
-  assert.deepEqual(JSON.parse(board.stdout).refusals.rows[0].categories,{http_521:4});
+  assert.deepEqual(JSON.parse(board.stdout).refusals.rows[0].categories,{crawl_empty_content:4});
   const permanent = runCase('half nondeferrable', ['nxdomain','broken','ok','ok','ok','ok']);
   assert.equal(permanent.payload.stop,'tool_error',permanent.result.stderr);
   assert.equal(permanent.payload.slices,1);
@@ -1567,4 +1575,73 @@ test('exact source membership imports 60 domains without visiting the state cach
   const mismatch = run();
   assert.notEqual(mismatch.status,0);
   assert.match(mismatch.stdout + mismatch.stderr,/bound to different bytes or strategy/);
+});
+
+test('legacy backlog never stalls a scoped supervisor and a genuinely quiet in-scope run stops', async (t) => {
+  const older = new Date(Date.now()-5_000*60_000).toISOString();
+  const step = {id:'fetch_verify_site',kind:'enrich',action:'tool_call',inputs:['business_name'],
+    tool:{server:'fixture',tools:['FETCH'],effect:{class:'data_lookup'}},
+    outputs:{site_verified:{type:'string',description:'Exact fixture verdict'}},output_map:{site_verified:'yes'}};
+  const setup = (stall) => {
+    const legacy = {id:'legacy_review',kind:'review',when:{conditions:[{field:'business_name',operator:'matches',value:'^legacy-'}]}};
+    const list = fixture(t,[legacy,step],[...sample(300,'legacy'),...sample(2,'fresh')]);
+    const path = join(list,'outbound.yaml');
+    const config = JSON.parse(readFileSync(path,'utf8'));
+    config.factory_run = {slice_rows:1,source_max_usd:0,default_row_estimate_usd:.01,daily_share_usd:5,wallets:['local'],contact_steps:['fetch_verify_site']};
+    writeFileSync(path,JSON.stringify(config));
+    writeFileSync(join(list,'.outbound/wallet-balances.json'),JSON.stringify([
+      {wallet:'local',balance_usd:5,observed_at:new Date().toISOString()},
+    ]));
+    const db = openListDb({listDir:list,readonly:false});
+    ensureFactorySchema(db);
+    db.prepare(`INSERT INTO stage_transitions(record_id,stage,entered_at,config_sha)
+      SELECT _row_id,'legacy_review',?,'old' FROM records WHERE rowid<=300`).run(older);
+    db.close();
+    const tool = join(list,'tool.cjs');
+    const clockMark = join(list,'advance-clock');
+    writeFileSync(tool, stall ? `
+      require('node:fs').writeFileSync(${JSON.stringify(clockMark)},'');
+      console.error('retryable enrichment error: {"retryable":true,"failures":[{"service":"first_party","category":"http_500"}]}');
+      process.exitCode=1;
+    ` : `require('node:fs').writeFileSync(${JSON.stringify(clockMark)},''); console.log(JSON.stringify({yes:"yes"}));`);
+    const preload = join(list,'clock.mjs');
+    writeFileSync(preload,`
+      import { existsSync } from 'node:fs';
+      const NativeDate=Date;
+      globalThis.Date=class extends NativeDate {
+        constructor(...args) {super(...(args.length ? args : [Date.now()]));}
+        static now() {return NativeDate.now()+(existsSync(${JSON.stringify(clockMark)}) ? 601000 : 0);}
+      };
+    `);
+    writeFileSync(join(list,'mcp.json'),JSON.stringify({mcpServers:{fixture:{
+      type:'command',command:process.execPath,args:[tool],
+      tools:[{slug:'FETCH',invoke:{argv:[],result:'stdout_json'}}],
+    }}}));
+    return {list,preload};
+  };
+  const run = ({list,preload}) => spawnSync(process.execPath,['--import',preload,cli,'run',list,'--keep-alive','--until','2','ready',
+    '--until-total','2','--run-cap-usd','1','--max-rows','4','--where','rowid > 300'],{
+    encoding:'utf8',env:{...process.env,AO_GLOBAL_ROOT:join(list,'global')},timeout:10_000,
+  });
+  const healthy=setup(false);
+  const old=await watchFactory({list:healthy.list,condition:'any',timeout:'30ms',interval:'10ms',code:'',since:'12h'});
+  assert.equal(old.exit,2);
+  const completed=run(healthy);
+  assert.equal(completed.status,0,completed.stderr+completed.stdout);
+  const receipt=JSON.parse(completed.stdout).result;
+  assert.equal(receipt.stop,'until_total');
+  assert.equal(receipt.slices,2);
+  const summary=JSON.parse(command(healthy.list,'status',healthy.list,'--stalls','--json').stdout);
+  assert.equal(summary.stalls.rows.find((row)=>row.flag==='BACKLOG' && row.stage==='legacy_review').waiting,300);
+  assert.equal(summary.stalls.rows.some((row)=>row.flag==='STALL'),false);
+
+  const stalled=setup(true);
+  const stopped=run(stalled);
+  assert.equal(stopped.status,1,stopped.stderr+stopped.stdout);
+  const stoppedResult=JSON.parse(stopped.stdout).result;
+  assert.equal(stoppedResult.stop,'stall');
+  assert.match(stoppedResult.detail,/fetch_verify_site stalled since/);
+  const mark=JSON.parse(readFileSync(join(stalled.list,'.outbound/factory-run-active.json'),'utf8'));
+  assert.equal(mark.stall.waiting,1);
+  assert.equal(mark.stall.stage,'fetch_verify_site');
 });

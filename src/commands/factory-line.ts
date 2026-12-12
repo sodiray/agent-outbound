@@ -1,7 +1,7 @@
 import { readContactQueue } from '../orchestrator/runtime/factory-queue.js';
 import { readSupervisor, supervisorLine } from './factory-supervisor-state.js';
+import { readRetryWindows } from '../orchestrator/pipeline/factory-tool-errors.js';
 import { factoryLedgerDay } from './factory-budget.js';
-import { readPendingToolOriginals, readRetryWindows } from '../orchestrator/pipeline/factory-tool-errors.js';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, join } from 'node:path';
@@ -13,7 +13,7 @@ import { baselineFactoryClears, canaryState, canaryWindow, configDigest, ensureF
 
 import { yieldStatus } from '../orchestrator/pipeline/yield-contracts.js';
 import { deriveStations, type Station } from './factory-history.js';
-import { factoryRunWindow, readWalletObservations, refreshWalletObservations } from './factory-observations.js';
+import { factoryRunWindow, readFactoryStall, readWalletObservations, refreshWalletObservations } from './factory-observations.js';
 import { resolveActiveContactId } from '../orchestrator/policy/load-contacts.js';
 
 type Row = Record<string, unknown>;
@@ -128,11 +128,7 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
     `).all(asOf) : []) as Station[];
     const steps = flattenPipelineSteps(config);
     const stepIds = [...new Map(steps.map((step) => [String(step.id), { ...step, id: String(step.id) }])).values()];
-    const configuredStepIds = new Set(stepIds.map(({ id }) => id));
-    const retryWindows = readRetryWindows(db, asOf, configuredStepIds);
-    const blockedOriginals = readPendingToolOriginals(db, asOf, configuredStepIds);
-    const cooling = new Set([...retryWindows, ...blockedOriginals]
-      .map(({ record_id, step_id }) => JSON.stringify([record_id, step_id])));
+    const retryWindows = selectedStage ? readRetryWindows(db,asOf,new Set(stepIds.map(({id}) => id))) : [];
     const transitions = [
       ...observed.filter((entry) => !entry.stage.startsWith('@')),
       ...deriveStations(db, stepIds, asOf, new Set(observed.filter((entry) => entry.stage !== '@baseline').map((entry) => entry.record_id))),
@@ -144,25 +140,15 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
     ])];
     const byStage = new Map(stages);
     for (const event of transitions) byStage.get(event.stage)?.push(event);
+    const activeIds = new Set(run?.ended === null ? run.slice?.ids : []);
     const stationed = [...byStage].map(([stage, entries]) => {
       const waiting = entries.filter((event) => !event.left_at || event.left_at > asOf);
       const advanced = entries.filter((event) => event.left_at && event.left_at <= asOf && event.outcome === 'passed');
       const rejected = entries.filter((event) => event.left_at && event.left_at <= asOf && event.outcome === 'rejected');
       const ages = waiting.map((event) => now - Date.parse(event.entered_at));
       const oldest = ages.reduce((max, age) => Math.max(max, age), 0);
-      const cycle = median(advanced.filter((event) => event.evidence === 'observed')
-        .map((event) => Date.parse(event.left_at) - Date.parse(event.entered_at)));
       const last = advanced.reduce((max, event) => Math.max(max, Date.parse(event.left_at)), 0);
-      const threshold = Math.max(600_000, (cycle ?? 0) * 5);
-      const recent = run && (run.ended === null || now - run.ended <= threshold);
-      const clock = run?.ended ?? now;
-      const progress = recent ? advanced.reduce((latest, event) => {
-        const time = Date.parse(event.left_at);
-        return time <= clock ? Math.max(latest, time) : latest;
-      }, run.started) : 0;
-      const actionable = waiting.filter(({ record_id }) => !cooling.has(JSON.stringify([record_id,stage])));
-      const oldestActionable = actionable.reduce((old, event) => Math.max(old, clock - Date.parse(event.entered_at)), 0);
-      const quiet = recent ? Math.min(oldestActionable, clock - progress) : 0;
+      const backlog = waiting.filter(({ record_id }) => !activeIds.has(record_id));
       return {
         stage, waiting: entries.length ? waiting.length : null, median_age_min: minutes(median(ages)),
         oldest_age_min: waiting.length ? minutes(oldest) : null,
@@ -170,8 +156,8 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         advanced: advanced.length, rejected: rejected.length,
         yield: advanced.length + rejected.length ? advanced.length / (advanced.length + rejected.length) : null,
         last_advanced: last ? new Date(last).toISOString() : null,
-        stall: waiting.length > 0 && quiet >= threshold,
-        stalled_at: quiet >= threshold ? new Date(clock - quiet + threshold).toISOString() : null, backlog: waiting.length > 0 && !recent, threshold_min: minutes(threshold),
+        backlog: backlog.length,
+        backlog_oldest_min: backlog.length ? minutes(backlog.reduce((oldest,event) => Math.max(oldest,now - Date.parse(event.entered_at)),0)) : null,
         evidence: stationEvidence(entries),
       };
     });
@@ -179,13 +165,13 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
     const { rows: _rows, count: _count, ...canary } = config.canary
       ? canaryWindow(db, config.canary, configDigest(listDir), asOf)
       : { rows: [], count: null, enabled: false, stopped: false };
+    const liveStall = readFactoryStall(db,run,now);
     const flags = [
-      ...stationed.filter(({ stall }) => stall).map(({ stage, oldest_age_min, threshold_min, stalled_at }) =>
-        ({ flag: 'STALL', stage, oldest_age_min, threshold_min, stalled_at })),
+      ...(liveStall ? [liveStall] : []),
       ...(canary.stopped ? [{ flag: 'ANDON', stage: null }] : []),
     ];
-    const backlog = stationed.filter(({ backlog: waiting }) => waiting)
-      .map(({ stage, oldest_age_min, threshold_min }) => ({ flag: 'BACKLOG', stage, oldest_age_min, threshold_min }));
+    const backlog = stationed.filter((entry) => entry.backlog > 0).map((entry) =>
+      ({ flag:'BACKLOG', stage:entry.stage, waiting:entry.backlog, oldest_age_min:entry.backlog_oldest_min }));
     const lane = config.list?.name || basename(listDir);
     const { share, zone } = spendPolicy(listDir, lane, config.operations?.timezone);
     const dayFormat = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -236,7 +222,9 @@ const statusLane = (listDir: string, asOf: string, cutoff: string, selectedStage
         { station: 'Refusals · spend', waiting_or_status: `${refusalTotal} · $${spend.spent_usd.toFixed(2)} / ${share === null ? '—' : `$${share.toFixed(2)}`}` },
         { station: 'Flow', waiting_or_status: flags.length
           ? `${flags.at(-1)?.flag === 'ANDON' ? 'ANDON' : `STALL ${flags[0]?.stage}`}${flags.length > 1 ? ` (+${flags.length - 1})` : ''}`
-          : backlog.length ? 'BACKLOG' : 'clear' },
+          : 'clear' },
+        ...(backlog.length ? [{ station: 'Backlog', waiting_or_status: `${backlog.reduce((sum, row) => sum + row.waiting, 0)} waiting outside live slice`,
+          oldest_min: Math.max(...backlog.map((row) => row.oldest_age_min ?? 0)) }] : []),
         ...(supervisor ? [{ station: 'Supervisor', waiting_or_status: supervisorLine(supervisor) }] : []),
         { station: 'Contacts FIFO', waiting_or_status: `depth ${contacts.depth} · waiting ${contacts.waiting} · holder ${contacts.holder ? `${contacts.holder.lane ?? 'unknown lane'} (PID ${contacts.holder.pid})` : 'none'}` },
         { station: 'Canary' , waiting_or_status: 'confidence' in canary

@@ -205,7 +205,15 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
     const cohortLine = () => selection.cohort
       ? ` · cohort: ${filter.replaceAll('\n', '\\n').replaceAll('\r', '\\r')} (${selection.cohort.size})` : '';
     const since = new Date().toISOString();
-    const observation: { finish?: () => void } = { finish: observeFactoryRun(listDir, runId) };
+    const observation: { current?: ReturnType<typeof observeFactoryRun> } = { current:observeFactoryRun(listDir,runId) };
+    const watchdog = setInterval(() => {
+      try { observation.current?.stall(); }
+      catch (error) {
+        if (!/^SQLITE_(?:BUSY|LOCKED)/.test(String((error as {code?: string})?.code))) {
+          line({ event:'stall_check_unavailable', detail:String(error) });
+        }
+      }
+    },5_000).unref();
     try {
       const db = openListDb({ listDir, readonly: false });
       try {
@@ -259,7 +267,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
               const afterLock = checkpoint();
               if (afterLock) return { stopped:complete(afterLock.reason,undefined,afterLock.detail) };
               selection.cohort=readCohort();
-              observation.finish=observeFactoryRun(listDir,runId);
+              observation.current=observeFactoryRun(listDir,runId);
               line({ event:'wallet_ready', cohort:cohortReceipt() });
               supervision?.walletReady();
               return { reselect:true };
@@ -276,8 +284,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
           }
           if (!waiting.active) {
             recordRefusal(refusal);
-            observation.finish?.();
-            observation.finish=undefined;
+            observation.current?.finish();
+            observation.current=undefined;
             await supervision.release();
             waiting.active = true;
           }
@@ -287,8 +295,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
       };
       const transport = { detail: '' };
       const pauseForProvider = async (detail: string) => {
-        observation.finish?.();
-        observation.finish = undefined;
+        observation.current?.finish();
+        observation.current = undefined;
         await supervision?.release();
         line({ event: 'provider_wait', detail });
         if (supervision) await supervision.waitForProvider(detail);
@@ -300,7 +308,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         const resumed = checkpoint();
         if (resumed) return complete(resumed.reason, undefined, resumed.detail);
         selection.cohort = readCohort();
-        observation.finish = observeFactoryRun(listDir, runId);
+        observation.current = observeFactoryRun(listDir, runId);
         line({ event: 'provider_resume', cohort: cohortReceipt() });
         supervision?.providerReady();
         return null;
@@ -334,7 +342,17 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
         if (admission.reselect) continue;
         state.slices += 1;
         line({ event: 'admission', slice: state.slices, ...estimate, rows: existing.length + toSource });
+        if (toSource) observation.current?.begin('source', [], toSource);
         const sourced = toSource ? await runSourcing({ listDir, limit: toSource }) : null;
+        const sourceStall = toSource ? observation.current?.stall() : undefined;
+        if (sourceStall) {
+          const settled = readSpend(since);
+          Object.assign(state,{spent:settled.actual_usd,reserved:settled.open_usd});
+          line({event:'source_settled_after_stall', slice:state.slices, sourced:sourced?.inserted_total ?? 0,
+            inserted_ids:sourced?.inserted_ids ?? []});
+          return complete('stall',undefined,`${sourceStall.stage} stalled since ${sourceStall.stalled_at}.`);
+        }
+        if (toSource) observation.current?.settle();
         const reportSlice = (pipeline: Awaited<ReturnType<typeof runPipelineDataflow>> | null, yields: YieldRow[] = [],
           deferred = { count: 0, categories: {} as Record<string, number> },
           scope: Id[] = [], arrivals: Id[] = [],
@@ -396,12 +414,20 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
           contactRetries.delete(row._row_id);
         }
         const yieldFrom = new Date().toISOString();
+        observation.current?.begin('pipeline',scope.map(({_row_id}) => _row_id));
+        const verifyMoving = async <T>(execute: () => Promise<T>) => {
+          const stall = observation.current?.stall();
+          if (stall) throw new Error(`Factory run stalled at ${stall.stage}; admission is paused.`);
+          return withSingleToolAttempt(execute);
+        };
         const pipeline = await runPipelineDataflow({
           listDir, where: `_row_id IN (${idsSql(scope)})`,
           factoryAdmission: (stepId, execute) => contacts.has(stepId)
-            ? withFactoryQueue(contactQueue, () => withSingleToolAttempt(execute), policy.contact_gap_ms, undefined, listDir)
-            : withSingleToolAttempt(execute),
+            ? withFactoryQueue(contactQueue, () => verifyMoving(execute), policy.contact_gap_ms, undefined, listDir)
+            : verifyMoving(execute),
         });
+        const stalled = observation.current?.stall();
+        observation.current?.settle();
         state.considered += 'records_in' in pipeline ? pipeline.records_in : 0;
         const arrivals = scopeArrivals(scope, snapshot.through);
         state.ready += arrivals.length;
@@ -438,6 +464,7 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
           line({ event: 'refusal', slice: state.slices, code, count, detail });
           progress(`refused:${code} ${count}\n  ${detail}\n`);
         }
+        if (stalled) return complete('stall',undefined,`${stalled.stage} stalled since ${stalled.stalled_at}.`);
         const individual = 'errors' in pipeline ? pipeline.errors : [];
         const laneRefusal = individual.find(({ refusal, error }) => refusal && isLaneRefusal(refusal, error));
         if (laneRefusal) return complete('refused', undefined, `${laneRefusal.refusal}: ${laneRefusal.error}`);
@@ -467,7 +494,8 @@ export const factoryRunCommand = async ({ list, until, budget, maxRows, where = 
       const interrupt = checkpoint();
       return interrupt ? complete(interrupt.reason,undefined,interrupt.detail) : complete(state.ready >= until ? 'target' : 'max_rows');
     } finally {
-      observation.finish?.();
+      clearInterval(watchdog);
+      observation.current?.finish();
     }
   });
   return (supervision ? execute() : withFactoryQueue(`lane:${listDir}`,execute)).catch((error: Error) => {

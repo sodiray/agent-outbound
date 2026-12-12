@@ -122,20 +122,20 @@ A downstream dependency skip is evidence that a station did not run and
 does not establish an entry. The full tables label evidence as `observed`,
 `derived`, `mixed` when both contribute, or `unobserved` where neither
 exists. Individual waiting rows identify their own provenance.
-Counts, ages, advances and yield combine both sources. Derived point
-events lack cycle duration, so only observed intervals contribute to the
-median pass cycle used by the stall threshold.
+Counts, ages, advances and yield combine both evidence sources.
 
-A cold line with waiting work shows `BACKLOG` and retains the real waiting
-ages. A bounded run opens its own clock after gaining the lane queue.
-While that run is active, a waiting station raises `STALL` when neither
-the run start, a pass during this run, nor the oldest current arrival is
-within the threshold. The threshold is five times the median observed
-completed pass cycle, with a ten-minute minimum. A completed run freezes
-that clock at its end and can show its stall for one station threshold
-afterward. A new run starts a fresh clock. The board exits nonzero for
-a stall or andon, including when the requested sections omit the alert.
-The runner checks for stalls before admission and after each completed slice.
+The Backlog line counts waiting records outside the live slice and shows
+their oldest age. Backlog appears on cold and active boards and cannot
+raise an alert. A bounded run records the exact IDs admitted in each
+slice. The live slice raises STALL after ten minutes with neither a
+settlement nor a real passed or rejected transition among those IDs.
+A sourcing slice uses its own admission clock until it returns.
+Settlements clear the active slice, and explicit wallet and provider
+waits suspend the clock. The runner checks during a slice, stops further
+admissions after a stall and lets in-flight requests settle under their
+existing custody bounds. A latched stall remains visible for ten minutes
+after the run ends. `watch any` and `watch stall` use the live flag,
+with the waiting count and oldest age from the affected slice.
 
 ## Lineage and withdrawal
 
@@ -299,6 +299,9 @@ The stop has reason `tool_error` and records the affected step, distinct
 row counts by category, retryability and one cleaned sample. This makes
 the repeat or concentration visible in status and watch while allowing
 isolated origin outages to cool down without blocking other work.
+Structured retryable first-party 5xx and connection failures in the
+site verification step cool the affected rows even when the same origin
+failure category appears in consecutive slices.
 
 
 When the agency ledger is enabled, the spend board combines native AO

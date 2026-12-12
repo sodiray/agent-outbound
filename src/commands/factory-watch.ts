@@ -105,7 +105,7 @@ export const watchFactory = async ({ list, condition, timeout, interval, code, s
         for (const flag of sections.stalls.rows.filter((entry) => entry.flag === 'STALL')) {
           const stage = sections.stages.rows.find((row) => row.stage === flag.stage);
           hits.push({ condition: 'stall', at: String(flag.stalled_at ?? sections.stalls.as_of),
-            result: { stage: { ...flag, waiting: stage?.waiting ?? null } } });
+            result: { stage: { ...flag, waiting: flag.waiting ?? stage?.waiting ?? null } } });
         }
       }
       if (want('refusal') && eligibleCodes.length && hasFactoryTable(db, 'refusals')) {
